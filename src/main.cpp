@@ -22,6 +22,11 @@
 #include <QPainter>
 #include <QPalette>
 #include <QProcess>
+#include <QFileInfo>
+#include <QRandomGenerator>
+#include <QRegularExpression>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QSaveFile>
 #include <QScreen>
 #include <QStandardPaths>
@@ -63,7 +68,10 @@ struct Config {
     Output output = Output::Clipboard;
     QString filePath;
     QString autosaveDir;
-    QString autosaveTemplate = QStringLiteral("kwinshot_{datetime}");
+    QString autosaveTemplate = QStringLiteral("{app}_{random}");
+    QString folderTemplate = QStringLiteral("yyyy-MM");
+    QString appName = QStringLiteral("unknown");
+    int randomLength = 10;
     QString screenName;
     bool copyToClipboard = false;
     bool printPath = false;
@@ -524,6 +532,54 @@ static bool writeOutput(const QImage &image, const Config &config)
     return true;
 }
 
+static QString cleanAppName(QString name)
+{
+    if (name.endsWith(QStringLiteral(".exe"), Qt::CaseInsensitive))
+        name.chop(4);
+    name.replace(QRegularExpression(QStringLiteral("[^A-Za-z0-9._-]")), QStringLiteral("_"));
+    return name.isEmpty() || name == QStringLiteral(".") || name == QStringLiteral("..")
+        ? QStringLiteral("unknown") : name.left(120);
+}
+
+static QString focusedAppName()
+{
+    QProcess process;
+    process.start(QStringLiteral("kdotool"), {QStringLiteral("getactivewindow"), QStringLiteral("getwindowpid")});
+    if (!process.waitForStarted(500) || !process.waitForFinished(2000)) {
+        if (process.state() != QProcess::NotRunning) {
+            process.kill();
+            process.waitForFinished();
+        }
+        return QStringLiteral("unknown");
+    }
+    bool ok = false;
+    const qint64 pid = QString::fromUtf8(process.readAllStandardOutput()).trimmed().toLongLong(&ok);
+    if (!ok || pid <= 0 || process.exitCode() != 0)
+        return QStringLiteral("unknown");
+    const QString proc = QStringLiteral("/proc/%1/").arg(pid);
+    QFile cmdline(proc + QStringLiteral("cmdline"));
+    if (cmdline.open(QIODevice::ReadOnly)) {
+        for (const QByteArray &arg : cmdline.readAll().split('\0')) {
+            QString candidate = QString::fromUtf8(arg);
+            if (candidate.endsWith(QStringLiteral(".exe"), Qt::CaseInsensitive)) {
+                candidate.replace(QChar('\\'), QChar('/'));
+                return cleanAppName(candidate.section(QChar('/'), -1));
+            }
+        }
+    }
+    const QString executable = QFileInfo(proc + QStringLiteral("exe")).symLinkTarget();
+    return cleanAppName(QFileInfo(executable).fileName());
+}
+
+static QString randomToken(int length)
+{
+    const QString alphabet = QStringLiteral("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789");
+    QString result;
+    for (int i = 0; i < length; ++i)
+        result += alphabet.at(QRandomGenerator::global()->bounded(int(alphabet.size())));
+    return result;
+}
+
 static QString autosavePath(const Config &config)
 {
     QString autosaveDirPath = expandHomePath(config.autosaveDir);
@@ -535,14 +591,17 @@ static QString autosavePath(const Config &config)
         autosaveDirPath = QDir(autosaveDirPath).filePath(QStringLiteral("Screenshots"));
     }
 
+    const QDateTime now = QDateTime::currentDateTime();
+    if (!config.folderTemplate.isEmpty())
+        autosaveDirPath = QDir(autosaveDirPath).filePath(now.toString(config.folderTemplate));
     QDir screenshotsDir(autosaveDirPath);
     if (!screenshotsDir.exists() && !screenshotsDir.mkpath(QStringLiteral("."))) {
         std::fprintf(stderr, "kwinshot: failed to create screenshots directory: %s\n", qPrintable(screenshotsDir.path()));
         return {};
     }
 
-    const QDateTime now = QDateTime::currentDateTime();
     QString baseName = config.autosaveTemplate;
+    baseName.replace(QStringLiteral("{app}"), config.appName);
     baseName.replace(QStringLiteral("{datetime}"), now.toString(QStringLiteral("yyyyMMdd_HHmmss")));
     baseName.replace(QStringLiteral("{date}"), now.toString(QStringLiteral("yyyyMMdd")));
     baseName.replace(QStringLiteral("{time}"), now.toString(QStringLiteral("HHmmss")));
@@ -552,12 +611,19 @@ static QString autosavePath(const Config &config)
         baseName.chop(4);
     }
 
-    QString filePath = screenshotsDir.filePath(baseName + QStringLiteral(".png"));
-    for (int suffix = 1; QFile::exists(filePath); ++suffix) {
-        filePath = screenshotsDir.filePath(QStringLiteral("%1_%2.png").arg(baseName).arg(suffix));
+    const bool random = baseName.contains(QStringLiteral("{random}"));
+    QString filePath;
+    for (int attempt = 0; attempt < 1000; ++attempt) {
+        QString name = baseName;
+        if (random)
+            name.replace(QStringLiteral("{random}"), randomToken(config.randomLength));
+        else if (attempt > 0)
+            name += QStringLiteral("_%1").arg(attempt);
+        filePath = screenshotsDir.filePath(name + QStringLiteral(".png"));
+        if (!QFile::exists(filePath))
+            return filePath;
     }
-
-    return filePath;
+    return {};
 }
 
 static bool saveImageWithDialog(const QImage &image)
@@ -1049,12 +1115,12 @@ static Config parseConfig(QApplication &app)
     QCommandLineOption stdoutOption(QStringLiteral("stdout"), QStringLiteral("Write PNG to stdout."));
     QCommandLineOption clipboardOption(QStringLiteral("clipboard"), QStringLiteral("Copy PNG to clipboard."));
     QCommandLineOption autosaveOption(QStringLiteral("autosave"),
-                                      QStringLiteral("Write PNG to ~/Pictures/Screenshots with a timestamped name."));
+                                      QStringLiteral("Write PNG to the configured screenshot directory."));
     QCommandLineOption autosaveDirOption(QStringLiteral("autosave-dir"),
-                                         QStringLiteral("Directory for --autosave. Defaults to ~/Pictures/Screenshots."),
+                                         QStringLiteral("Directory for --autosave. Defaults to /mnt/share/Screenshots."),
                                          QStringLiteral("path"));
     QCommandLineOption autosaveTemplateOption(QStringLiteral("autosave-template"),
-                                              QStringLiteral("Filename template for --autosave. Supports {datetime}, {date}, {time}, and {target}."),
+                                              QStringLiteral("Filename template for --autosave. Supports {datetime}, {date}, {time}, {target}, {app}, and {random}."),
                                               QStringLiteral("template"));
     QCommandLineOption printPathOption(QStringLiteral("print-path"),
                                        QStringLiteral("Print the saved file path for --file or --autosave."));
@@ -1102,6 +1168,22 @@ static Config parseConfig(QApplication &app)
     parser.process(app);
 
     Config config;
+    config.autosaveDir = QStringLiteral("/mnt/share/Screenshots");
+    QFile settings(QStandardPaths::writableLocation(QStandardPaths::ConfigLocation)
+                   + QStringLiteral("/kwinshot/config.json"));
+    if (settings.open(QIODevice::ReadOnly)) {
+        const QJsonObject obj = QJsonDocument::fromJson(settings.readAll()).object();
+        config.autosaveDir = obj.value(QStringLiteral("save_directory")).toString(config.autosaveDir);
+        const QString filename = obj.value(QStringLiteral("filename_template")).toString(config.autosaveTemplate);
+        if (!filename.isEmpty() && !filename.contains(QChar('/')) && !filename.contains(QChar('\\')))
+            config.autosaveTemplate = filename;
+        const QString folder = obj.value(QStringLiteral("folder_template")).toString(QStringLiteral("YYYY-MM"));
+        if (folder.isEmpty())
+            config.folderTemplate.clear();
+        else if (folder == QStringLiteral("YYYY-MM"))
+            config.folderTemplate = QStringLiteral("yyyy-MM");
+        config.randomLength = qBound(1, obj.value(QStringLiteral("random_length")).toInt(10), 64);
+    }
     config.borderColor = defaultBorderColor(app);
     config.freeze = !parser.isSet(noFreezeOption);
     config.includeCursor = parser.isSet(includeCursorOption);
@@ -1296,6 +1378,9 @@ int main(int argc, char **argv)
         std::fprintf(stderr, "kwinshot: another instance is already running\n");
         return 1;
     }
+
+    if (config.output == Output::Autosave && config.autosaveTemplate.contains(QStringLiteral("{app}")))
+        config.appName = focusedAppName();
 
     QImage image;
     if (config.target == Target::ActiveWindow) {

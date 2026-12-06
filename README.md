@@ -175,3 +175,18 @@ shadowing the installed system entry.
 ## License
 
 MIT
+
+
+## Custom fork: app-based screenshot names
+
+Install [kdotool](https://github.com/jinliu/kdotool) (Plasma 6) in your PATH before using app-based names. The focused window PID is queried before the overlay appears; executable names retain case and Wine .exe arguments are detected on a best-effort basis. If the PID cannot be resolved, the name is `unknown`.
+
+The **Capture Region to File and Clipboard** action defaults to Print Screen. Reassign Spectacle's Print shortcut in KDE Settings if it conflicts. Region cancellation creates no screenshot or monthly folder. Default output is `/mnt/share/Screenshots/YYYY-MM/app_random.png`. Ensure the share is mounted and writable before capturing.
+
+Optional configuration in `~/.config/kwinshot/config.json`:
+
+```json
+{"save_directory":"/mnt/share/Screenshots","folder_template":"YYYY-MM","filename_template":"{app}_{random}","random_length":10}
+```
+
+Set folder_template to an empty string to disable monthly folders. The original CLI capture modes remain available. Use `kwinshot region --autosave --clipboard --print-path` to test saving, or omit --clipboard to save without copying.
