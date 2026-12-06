@@ -50,6 +50,17 @@
 #include <QDesktopServices>
 #include <QUrl>
 #include <QAction>
+#include <QTabWidget>
+#include <QSlider>
+#include <QListWidget>
+#include <QDirIterator>
+#include <QImageReader>
+#include <QImageWriter>
+#include <QStorageInfo>
+#include <QUuid>
+#include <QCryptographicHash>
+#include <QScrollArea>
+#include <algorithm>
 #include <QSaveFile>
 #include <QScreen>
 #include <QStandardPaths>
@@ -99,6 +110,17 @@ struct Config {
     bool cursorMonitor = false;
     bool copyToClipboard = false;
     bool captureSound = true;
+    int soundVolume = 50;
+    QString soundStyle = QStringLiteral("soft");
+    QString soundFile;
+    bool notifications = true;
+    QString secondaryDir;
+    QString secondaryMount;
+    QString imageFormat = QStringLiteral("png");
+    int imageQuality = 90;
+    bool retryCopies = true;
+    bool ocr = false;
+    QString ocrLanguage = QStringLiteral("eng");
     bool printPath = false;
     bool includeCursor = false;
     bool includeDecoration = false;
@@ -430,10 +452,10 @@ static void stopProcess(QProcess &process)
     }
 }
 
-static bool writeClipboard(const QByteArray &png)
+static bool writeClipboard(const QByteArray &png, const QString &mime = QStringLiteral("image/png"))
 {
     QProcess wlCopy;
-    wlCopy.start(QStringLiteral("wl-copy"), {QStringLiteral("--type"), QStringLiteral("image/png")});
+    wlCopy.start(QStringLiteral("wl-copy"), {QStringLiteral("--type"), mime});
 
     if (!wlCopy.waitForStarted(2000)) {
         std::fprintf(stderr, "kwinshot: failed to start wl-copy\n");
@@ -482,8 +504,9 @@ static bool writeClipboard(const QByteArray &png)
 
 // An original, quiet 110 ms confirmation tone. No downloaded sound files
 // or extra Qt modules are required; playback uses the desktop audio server.
-static void playCaptureSound()
+static void playCaptureSound(int volume = 50, const QString &style = QStringLiteral("soft"), const QString &custom = {})
 {
+    if (volume <= 0) return;
     QString player = QStandardPaths::findExecutable(QStringLiteral("pw-play"));
     if (player.isEmpty())
         player = QStandardPaths::findExecutable(QStringLiteral("paplay"));
@@ -492,6 +515,21 @@ static void playCaptureSound()
         return;
     }
 
+    if (style == QStringLiteral("custom") && QFileInfo(custom).isFile()) {
+        QProcess process;
+        QStringList args;
+        if (QFileInfo(player).fileName() == QStringLiteral("pw-play"))
+            args << QStringLiteral("--volume") << QString::number(volume / 100.0);
+        else
+            args << QStringLiteral("--volume=") + QString::number(volume * 65536 / 100);
+        args << custom;
+        process.start(player, args);
+        if (process.waitForStarted(500) && !process.waitForFinished(3000)) {
+            process.kill();
+            process.waitForFinished(500);
+        }
+        return;
+    }
     constexpr int rate = 24000;
     constexpr int samples = 2640;
     constexpr double pi = 3.14159265358979323846;
@@ -511,7 +549,8 @@ static void playCaptureSound()
         const double decay = std::exp(-t * 35.0) * qMin(1.0, (0.11 - t) / 0.01);
         const double tone = 0.72 * std::sin(2 * pi * 950 * t)
                           + 0.28 * std::sin(2 * pi * 1450 * t);
-        out << qint16(5000.0 * attack * decay * tone);
+        const double wave = style == QStringLiteral("shutter") ? 0.6 * std::sin(2 * pi * 1800 * t) + 0.4 * std::sin(2 * pi * 3100 * t) : style == QStringLiteral("chime") ? std::sin(2 * pi * 1250 * t) : tone;
+        out << qint16(5000.0 * (volume / 50.0) * attack * decay * wave);
     }
 
     QTemporaryFile file(QDir::temp().filePath(QStringLiteral("kwinshot-sound-XXXXXX.wav")));
@@ -529,6 +568,167 @@ static void playCaptureSound()
     }
 }
 
+static QString localScreenshotDir()
+{
+    QString path = QStandardPaths::writableLocation(QStandardPaths::PicturesLocation);
+    if (path.isEmpty()) path = QDir::homePath() + QStringLiteral("/Pictures");
+    return QDir(path).filePath(QStringLiteral("Screenshots"));
+}
+
+static QString queueDir()
+{
+    return QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation) + QStringLiteral("/pending-copies");
+}
+
+static bool saveJsonFile(const QString &path, const QJsonObject &obj)
+{
+    if (!QDir().mkpath(QFileInfo(path).absolutePath())) return false;
+    QSaveFile file(path);
+    const QByteArray data = QJsonDocument(obj).toJson();
+    return file.open(QIODevice::WriteOnly) && file.write(data) == data.size() && file.commit();
+}
+
+static QJsonObject loadJsonFile(const QString &path)
+{
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) return {};
+    return QJsonDocument::fromJson(file.readAll()).object();
+}
+
+static bool mountAvailable(const QString &mount)
+{
+    if (mount.isEmpty()) return true;
+    const QString expected = QDir::cleanPath(mount);
+    for (const QStorageInfo &storage : QStorageInfo::mountedVolumes())
+        if (storage.isValid() && storage.isReady() && QDir::cleanPath(storage.rootPath()) == expected)
+            return true;
+    return false;
+}
+
+static QByteArray fileHash(const QString &path)
+{
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) return {};
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    return hash.addData(&file) ? hash.result() : QByteArray();
+}
+
+static bool mirrorFile(const QString &source, const QString &destination, const QString &mount)
+{
+    if (!mountAvailable(mount) || !QFileInfo(source).isFile()) return false;
+    if (QDir::cleanPath(source) == QDir::cleanPath(destination)) return true;
+    if (QFileInfo::exists(destination)) {
+        const QByteArray hash = fileHash(source);
+        return !hash.isEmpty() && hash == fileHash(destination);
+    }
+    if (!QDir().mkpath(QFileInfo(destination).absolutePath()) || !mountAvailable(mount))
+        return false;
+    QFile input(source);
+    QSaveFile output(destination);
+    if (!input.open(QIODevice::ReadOnly) || !output.open(QIODevice::WriteOnly)) return false;
+    while (!input.atEnd()) {
+        const QByteArray bytes = input.read(1024 * 1024);
+        if (bytes.isEmpty() || output.write(bytes) != bytes.size()) return false;
+    }
+    if (!mountAvailable(mount) || QFileInfo::exists(destination)) return false;
+    return output.commit();
+}
+
+static int retryPendingCopies()
+{
+    QDir dir(queueDir());
+    if (!dir.exists()) return 0;
+    QLockFile lock(dir.filePath(QStringLiteral(".lock")));
+    if (!lock.tryLock(0)) return 0;
+    for (const QString &name : dir.entryList({QStringLiteral("*.json")}, QDir::Files)) {
+        const QString job = dir.filePath(name);
+        const QJsonObject obj = loadJsonFile(job);
+        const QString source = obj.value(QStringLiteral("source")).toString();
+        const QString destination = obj.value(QStringLiteral("destination")).toString();
+        const QString mount = obj.value(QStringLiteral("mount")).toString();
+        if (QDir::isAbsolutePath(source) && QDir::isAbsolutePath(destination) &&
+            mirrorFile(source, destination, mount))
+            QFile::remove(job);
+    }
+    return 0;
+}
+
+static bool pendingSource(const QString &path)
+{
+    QDir dir(queueDir());
+    for (const QString &name : dir.entryList({QStringLiteral("*.json")}, QDir::Files))
+        if (loadJsonFile(dir.filePath(name)).value(QStringLiteral("source")).toString() == path)
+            return true;
+    return false;
+}
+
+static void deleteScreenshot(const QString &path, QWidget *parent = nullptr)
+{
+    if (pendingSource(path)) {
+        QMessageBox::warning(parent, QStringLiteral("KWinShot"), QStringLiteral("This screenshot still has a pending second copy."));
+        return;
+    }
+    if (QMessageBox::question(parent, QStringLiteral("Delete screenshot?"),
+        QStringLiteral("Move this screenshot to the trash?\n") + path) == QMessageBox::Yes &&
+        !QFile::moveToTrash(path))
+        QMessageBox::warning(parent, QStringLiteral("KWinShot"), QStringLiteral("Could not move the screenshot to the trash."));
+}
+
+static void openScreenshotFolder(const QString &path)
+{
+    QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(path).absolutePath()));
+}
+
+static int screenshotNotification(const QString &path, const QString &detail)
+{
+    const QString program = QStandardPaths::findExecutable(QStringLiteral("notify-send"));
+    if (program.isEmpty()) return 0;
+    QProcess process;
+    process.start(program, {QStringLiteral("--app-name=KWinShot"), QStringLiteral("--icon=camera-photo"),
+        QStringLiteral("--expire-time=7000"), QStringLiteral("--wait"),
+        QStringLiteral("--action=open=Open"), QStringLiteral("--action=folder=Open folder"),
+        QStringLiteral("--action=delete=Delete"),
+        QStringLiteral("Screenshot saved"), QFileInfo(path).fileName() + detail});
+    if (!process.waitForStarted(1000)) return 0;
+    // A separate helper waits for actions; capture itself never waits.
+    if (!process.waitForFinished(120000)) {
+        process.kill();
+        process.waitForFinished(500);
+        return 0;
+    }
+    const QString action = QString::fromUtf8(process.readAllStandardOutput()).trimmed();
+    if (action == QStringLiteral("open")) QDesktopServices::openUrl(QUrl::fromLocalFile(path));
+    else if (action == QStringLiteral("folder")) openScreenshotFolder(path);
+    else if (action == QStringLiteral("delete")) deleteScreenshot(path);
+    return 0;
+}
+
+static bool recognizeText(const QImage &image, const Config &config)
+{
+    const QString executable = QStandardPaths::findExecutable(QStringLiteral("tesseract"));
+    if (executable.isEmpty()) {
+        QMessageBox::warning(nullptr, QStringLiteral("KWinShot OCR"), QStringLiteral("Install tesseract and a language pack first."));
+        return false;
+    }
+    QTemporaryFile input(QDir::temp().filePath(QStringLiteral("kwinshot-ocr-XXXXXX.png")));
+    if (!input.open() || !image.save(&input, "PNG") || !input.flush()) return false;
+    input.close();
+    QProcess process;
+    process.start(executable, {input.fileName(), QStringLiteral("stdout"), QStringLiteral("-l"), config.ocrLanguage});
+    if (!process.waitForStarted(1000) || !process.waitForFinished(60000)) {
+        stopProcess(process);
+        return false;
+    }
+    const QByteArray text = process.readAllStandardOutput().trimmed();
+    if (process.exitCode() != 0 || text.isEmpty()) {
+        QMessageBox::warning(nullptr, QStringLiteral("KWinShot OCR"), QStringLiteral("No text recognized, or the selected language pack is missing."));
+        return false;
+    }
+    const bool ok = writeClipboard(text, QStringLiteral("text/plain;charset=utf-8"));
+    if (ok && config.captureSound) playCaptureSound(config.soundVolume, config.soundStyle, config.soundFile);
+    return ok;
+}
+
 static bool writeOutput(const QImage &image, const Config &config)
 {
     if (config.output == Output::Clipboard) {
@@ -537,7 +737,7 @@ static bool writeOutput(const QImage &image, const Config &config)
             return false;
         }
         const bool ok = writeClipboard(png);
-        if (ok && config.captureSound) playCaptureSound();
+        if (ok && config.captureSound) playCaptureSound(config.soundVolume, config.soundStyle, config.soundFile);
         return ok;
     }
 
@@ -554,61 +754,58 @@ static bool writeOutput(const QImage &image, const Config &config)
         return true;
     }
 
-    if (config.output == Output::Autosave) {
-        const QString filePath = autosavePath(config);
-        if (filePath.isEmpty()) {
-            return false;
-        }
-        Config fileConfig = config;
-        fileConfig.output = Output::File;
-        fileConfig.filePath = filePath;
-        return writeOutput(image, fileConfig);
-    }
-
-    QSaveFile file(config.filePath);
+    const bool autosave = config.output == Output::Autosave;
+    const QString path = autosave ? autosavePath(config) : config.filePath;
+    if (path.isEmpty()) return false;
+    const QByteArray format = autosave ? config.imageFormat.toLatin1() : QByteArray("png");
+    QSaveFile file(path);
     if (!file.open(QIODevice::WriteOnly)) {
-        std::fprintf(stderr, "kwinshot: failed to open output file: %s\n", qPrintable(config.filePath));
+        std::fprintf(stderr, "kwinshot: failed to open %s: %s\n", qPrintable(path), qPrintable(file.errorString()));
+        return false;
+    }
+    QImageWriter writer(&file, format);
+    if (format == "jpeg" || format == "webp") writer.setQuality(config.imageQuality);
+    if (!writer.write(image) || !file.commit()) {
+        std::fprintf(stderr, "kwinshot: failed to save %s: %s\n", qPrintable(path), qPrintable(writer.errorString()));
         return false;
     }
 
-    QByteArray png;
+    QString detail;
+    if (autosave && !config.secondaryDir.isEmpty()) {
+        const QString relative = QDir(expandHomePath(config.autosaveDir)).relativeFilePath(path);
+        const QString dest = QDir(expandHomePath(config.secondaryDir)).filePath(relative);
+        if (QDir::cleanPath(path) != QDir::cleanPath(dest)) {
+            if (config.retryCopies) {
+                const QString job = QDir(queueDir()).filePath(QUuid::createUuid().toString(QUuid::WithoutBraces) + QStringLiteral(".json"));
+                if (saveJsonFile(job, {{QStringLiteral("source"), path}, {QStringLiteral("destination"), dest},
+                    {QStringLiteral("mount"), config.secondaryMount}})) {
+                    QProcess::startDetached(QCoreApplication::applicationFilePath(), {QStringLiteral("--sync-pending")});
+                    detail = QStringLiteral("\nSecond copy queued.");
+                } else {
+                    detail = QStringLiteral("\nCould not queue second copy.");
+                    std::fprintf(stderr, "kwinshot: could not queue secondary copy\n");
+                }
+            } else if (!mirrorFile(path, dest, config.secondaryMount)) {
+                detail = QStringLiteral("\nSecond destination unavailable; local copy saved.");
+                std::fprintf(stderr, "kwinshot: secondary copy failed\n");
+            }
+        }
+    }
+    if (config.captureSound) playCaptureSound(config.soundVolume, config.soundStyle, config.soundFile);
     if (config.copyToClipboard) {
-        png = imageToPng(image);
-        if (png.isEmpty()) {
-            return false;
-        }
-        if (file.write(png) != png.size()) {
-            std::fprintf(stderr, "kwinshot: failed to write screenshot: %s\n", qPrintable(file.errorString()));
-            return false;
-        }
-    } else {
-        if (!image.save(&file, "PNG")) {
-            std::fprintf(stderr, "kwinshot: failed to write screenshot: %s\n", qPrintable(file.errorString()));
-            return false;
-        }
+        const QByteArray png = imageToPng(image);
+        if (png.isEmpty() || !writeClipboard(png))
+            std::fprintf(stderr, "kwinshot: saved screenshot, but clipboard copy failed\n");
     }
-
-    if (!file.commit()) {
-        std::fprintf(stderr, "kwinshot: failed to finalize output file: %s\n", qPrintable(file.errorString()));
-        return false;
-    }
-
-    if (config.captureSound) playCaptureSound();
-
-    if (config.copyToClipboard) {
-        if (!writeClipboard(png)) {
-            std::fprintf(stderr, "kwinshot: saved screenshot, but failed to copy it to clipboard\n");
-            return false;
-        }
-    }
-
+    if (autosave && config.notifications)
+        QProcess::startDetached(QCoreApplication::applicationFilePath(), {QStringLiteral("--notify-saved"), path, detail});
     if (config.printPath) {
-        std::printf("%s\n", qPrintable(config.filePath));
+        std::printf("%s\n", qPrintable(path));
         std::fflush(stdout);
     }
-
     return true;
 }
+
 
 static QString cleanAppName(QString name)
 {
@@ -738,9 +935,8 @@ static QString autosavePath(const Config &config)
     baseName.replace(QStringLiteral("{time}"), now.toString(QStringLiteral("HHmmss")));
     baseName.replace(QStringLiteral("{target}"), targetName(config.target));
 
-    if (baseName.endsWith(QStringLiteral(".png"), Qt::CaseInsensitive)) {
-        baseName.chop(4);
-    }
+    baseName.remove(QRegularExpression(QStringLiteral("\\.(png|jpe?g|webp)$"), QRegularExpression::CaseInsensitiveOption));
+    const QString extension = config.imageFormat == QStringLiteral("jpeg") ? QStringLiteral(".jpg") : QStringLiteral(".") + config.imageFormat;
 
     const bool random = baseName.contains(QStringLiteral("{random}"));
     QString filePath;
@@ -750,7 +946,7 @@ static QString autosavePath(const Config &config)
             name.replace(QStringLiteral("{random}"), randomToken(config.randomLength));
         else if (attempt > 0)
             name += QStringLiteral("_%1").arg(attempt);
-        filePath = screenshotsDir.filePath(name + QStringLiteral(".png"));
+        filePath = screenshotsDir.filePath(name + extension);
         if (!QFile::exists(filePath))
             return filePath;
     }
@@ -1245,7 +1441,15 @@ static QJsonObject readSettings()
     QFile file(settingsPath());
     if (!file.open(QIODevice::ReadOnly))
         return {};
-    return QJsonDocument::fromJson(file.readAll()).object();
+    QJsonObject obj = QJsonDocument::fromJson(file.readAll()).object();
+    // Migrate the old fork's network-only default, preserving it as the mirror.
+    if (!obj.contains(QStringLiteral("secondary_directory")) &&
+        obj.value(QStringLiteral("save_directory")).toString() == QStringLiteral("/mnt/share/Screenshots")) {
+        obj.insert(QStringLiteral("save_directory"), localScreenshotDir());
+        obj.insert(QStringLiteral("secondary_directory"), QStringLiteral("/mnt/share/Screenshots"));
+        obj.insert(QStringLiteral("secondary_mount"), QStringLiteral("/mnt/share"));
+    }
+    return obj;
 }
 
 static QString autostartPath()
@@ -1292,7 +1496,17 @@ static bool launchTray()
 static QJsonObject defaultSettings()
 {
     return {
-        {QStringLiteral("save_directory"), QStringLiteral("/mnt/share/Screenshots")},
+        {QStringLiteral("save_directory"), localScreenshotDir()},
+        {QStringLiteral("secondary_directory"), QString()},
+        {QStringLiteral("secondary_mount"), QString()},
+        {QStringLiteral("retry_copies"), true},
+        {QStringLiteral("image_format"), QStringLiteral("png")},
+        {QStringLiteral("image_quality"), 90},
+        {QStringLiteral("notifications"), true},
+        {QStringLiteral("sound_volume"), 50},
+        {QStringLiteral("sound_style"), QStringLiteral("soft")},
+        {QStringLiteral("sound_file"), QString()},
+        {QStringLiteral("ocr_language"), QStringLiteral("eng")},
         {QStringLiteral("folder_template"), QStringLiteral("YYYY-MM")},
         {QStringLiteral("filename_template"), QStringLiteral("{app}_{random}")},
         {QStringLiteral("random_length"), 10},
@@ -1548,6 +1762,8 @@ static Config parseConfig(QApplication &app)
     parser.addOption(QCommandLineOption(QStringLiteral("settings"), QStringLiteral("Open graphical settings.")));
     QCommandLineOption configuredOption(QStringLiteral("capture"), QStringLiteral("Capture using the saved GUI settings."));
     parser.addOption(configuredOption);
+    QCommandLineOption ocrOption(QStringLiteral("ocr"), QStringLiteral("Extract region text to the clipboard using Tesseract."));
+    parser.addOption(ocrOption);
 
     QCommandLineOption fileOption(QStringList{QStringLiteral("f"), QStringLiteral("file")},
                                   QStringLiteral("Write PNG to file."),
@@ -1608,7 +1824,7 @@ static Config parseConfig(QApplication &app)
     parser.process(app);
 
     Config config;
-    config.autosaveDir = QStringLiteral("/mnt/share/Screenshots");
+    config.autosaveDir = localScreenshotDir();
     const QJsonObject obj = readSettings();
     {
         config.autosaveDir = obj.value(QStringLiteral("save_directory")).toString(config.autosaveDir);
@@ -1623,6 +1839,22 @@ static Config parseConfig(QApplication &app)
         config.randomLength = qBound(1, obj.value(QStringLiteral("random_length")).toInt(10), 64);
     }
     config.captureSound = obj.value(QStringLiteral("capture_sound")).toBool(true);
+    config.soundVolume = qBound(0, obj.value(QStringLiteral("sound_volume")).toInt(50), 100);
+    config.soundStyle = obj.value(QStringLiteral("sound_style")).toString(QStringLiteral("soft"));
+    config.soundFile = obj.value(QStringLiteral("sound_file")).toString();
+    config.notifications = obj.value(QStringLiteral("notifications")).toBool(true);
+    config.secondaryDir = expandHomePath(obj.value(QStringLiteral("secondary_directory")).toString());
+    config.secondaryMount = expandHomePath(obj.value(QStringLiteral("secondary_mount")).toString());
+    if (!QDir::isAbsolutePath(config.secondaryDir)) config.secondaryDir.clear();
+    if (!config.secondaryMount.isEmpty() && (!QDir::isAbsolutePath(config.secondaryMount) ||
+        !(config.secondaryDir == config.secondaryMount || config.secondaryDir.startsWith(config.secondaryMount + QStringLiteral("/")))))
+        config.secondaryDir.clear();
+    config.retryCopies = obj.value(QStringLiteral("retry_copies")).toBool(true);
+    config.imageFormat = obj.value(QStringLiteral("image_format")).toString(QStringLiteral("png"));
+    if (config.imageFormat != QStringLiteral("jpeg") && config.imageFormat != QStringLiteral("webp"))
+        config.imageFormat = QStringLiteral("png");
+    config.imageQuality = qBound(1, obj.value(QStringLiteral("image_quality")).toInt(90), 100);
+    config.ocrLanguage = obj.value(QStringLiteral("ocr_language")).toString(QStringLiteral("eng"));
     config.borderColor = defaultBorderColor(app);
     config.freeze = obj.value(QStringLiteral("freeze_screen")).toBool(true) && !parser.isSet(noFreezeOption);
     config.includeCursor = obj.value(QStringLiteral("include_cursor")).toBool(false) || parser.isSet(includeCursorOption);
@@ -1703,6 +1935,9 @@ static Config parseConfig(QApplication &app)
                                   1);
     }
 
+    config.ocr = parser.isSet(ocrOption);
+    if (config.ocr && config.target != Target::Region)
+        parser.showMessageAndExit(QCommandLineParser::MessageType::Error, QStringLiteral("--ocr requires region capture."), 1);
     const bool implicitCapture = !parser.isSet(fileOption) && !parser.isSet(stdoutOption) && !parser.isSet(autosaveOption) && !parser.isSet(clipboardOption) && (config.target == Target::Region || config.target == Target::Fullscreen);
     const bool configuredCapture = parser.isSet(configuredOption) || implicitCapture;
     config.cursorMonitor = configuredCapture && config.target == Target::Fullscreen && config.screenName.isEmpty() && !config.interactive;
@@ -1809,6 +2044,7 @@ static Config parseConfig(QApplication &app)
         config.output = Output::Clipboard;
     }
 
+    if (config.ocr) config.chooseOutput = false;
     return config;
 }
 
@@ -1819,6 +2055,10 @@ int main(int argc, char **argv)
     QCoreApplication::setApplicationVersion(QStringLiteral("0.1.0"));
     QGuiApplication::setDesktopFileName(QStringLiteral("net.local.kwinshot"));
 
+    if (app.arguments().size() == 2 && app.arguments().at(1) == QStringLiteral("--sync-pending"))
+        return retryPendingCopies();
+    if (app.arguments().size() == 4 && app.arguments().at(1) == QStringLiteral("--notify-saved"))
+        return screenshotNotification(app.arguments().at(2), app.arguments().at(3));
     if (app.arguments().size() == 2 && app.arguments().at(1) == QStringLiteral("--tray"))
         return runTray(app);
 
@@ -1912,6 +2152,8 @@ int main(int argc, char **argv)
             QMessageBox::warning(nullptr, QStringLiteral("KWinShot"), QStringLiteral("KWin did not return a screenshot. Run kwinshot region --capture --debug in a terminal to diagnose."));
         return 1;
     }
+
+    if (config.ocr) return recognizeText(image, config) ? 0 : 1;
 
     if (!writeOutput(image, config)) {
         if (config.output == Output::Autosave)
