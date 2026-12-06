@@ -587,32 +587,54 @@ static QString focusedAppName()
 
 // Wayland clients cannot reliably query the global cursor position before
 // receiving pointer events. Ask KWin via the existing kdotool dependency.
-static QString monitorUnderCursor()
+static QString runKdotool(const QStringList &arguments)
 {
     QProcess process;
-    process.start(QStringLiteral("kdotool"), {QStringLiteral("getmouselocation")});
-    if (!process.waitForStarted(500) || !process.waitForFinished(2000)) {
+    process.start(QStringLiteral("kdotool"), arguments);
+    if (!process.waitForStarted(1000) || !process.waitForFinished(6000)) {
         if (process.state() != QProcess::NotRunning) {
             process.kill();
             process.waitForFinished();
         }
         return {};
     }
-    if (process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0)
+    if (process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0) {
+        std::fprintf(stderr, "kwinshot: kdotool: %s\n", process.readAllStandardError().constData());
         return {};
-    const QString output = QString::fromUtf8(process.readAllStandardOutput());
-    const QRegularExpression xPattern(QStringLiteral("\\bx[:=](-?\\d+)"), QRegularExpression::CaseInsensitiveOption);
-    const QRegularExpression yPattern(QStringLiteral("\\by[:=](-?\\d+)"), QRegularExpression::CaseInsensitiveOption);
+    }
+    return QString::fromUtf8(process.readAllStandardOutput()).trimmed();
+}
+
+static QString monitorUnderCursor()
+{
+    const auto screens = QGuiApplication::screens();
+    if (screens.size() == 1)
+        return screens.first()->name();
+
+    // Prefer KWin's own output lookup when the installed kdotool supports scripts.
+    const QString name = runKdotool({QStringLiteral("kwinscript"), QStringLiteral("--inline"),
+        QStringLiteral("var s=workspace.screenAt(workspace.cursorPos); if(s) output_result(s.name);")});
+    for (const QScreen *screen : screens) {
+        if (screen->name() == name)
+            return name;
+    }
+
+    // Older kdotool releases expose cursor coordinates in shell format.
+    const QString output = runKdotool({QStringLiteral("getmouselocation"), QStringLiteral("--shell")});
+    const QRegularExpression xPattern(QStringLiteral("\\bX\\s*[=:]\\s*(-?\\d+(?:\\.\\d+)?)"), QRegularExpression::CaseInsensitiveOption);
+    const QRegularExpression yPattern(QStringLiteral("\\bY\\s*[=:]\\s*(-?\\d+(?:\\.\\d+)?)"), QRegularExpression::CaseInsensitiveOption);
     const auto xMatch = xPattern.match(output);
     const auto yMatch = yPattern.match(output);
-    if (!xMatch.hasMatch() || !yMatch.hasMatch())
+    if (!xMatch.hasMatch() || !yMatch.hasMatch()) {
+        std::fprintf(stderr, "kwinshot: cursor query returned: %s\n", qPrintable(output));
         return {};
+    }
     bool xOk = false, yOk = false;
-    const int x = xMatch.captured(1).toInt(&xOk);
-    const int y = yMatch.captured(1).toInt(&yOk);
+    const double x = xMatch.captured(1).toDouble(&xOk);
+    const double y = yMatch.captured(1).toDouble(&yOk);
     if (!xOk || !yOk)
         return {};
-    const QScreen *screen = QGuiApplication::screenAt(QPoint(x, y));
+    const QScreen *screen = QGuiApplication::screenAt(QPoint(int(std::floor(x)), int(std::floor(y))));
     return screen ? screen->name() : QString();
 }
 
@@ -1482,7 +1504,9 @@ static Config parseConfig(QApplication &app)
                                   1);
     }
 
-    config.cursorMonitor = parser.isSet(configuredOption) && config.target == Target::Fullscreen && config.screenName.isEmpty() && !config.interactive;
+    const bool implicitCapture = !parser.isSet(fileOption) && !parser.isSet(stdoutOption) && !parser.isSet(autosaveOption) && !parser.isSet(clipboardOption) && (config.target == Target::Region || config.target == Target::Fullscreen);
+    const bool configuredCapture = parser.isSet(configuredOption) || implicitCapture;
+    config.cursorMonitor = configuredCapture && config.target == Target::Fullscreen && config.screenName.isEmpty() && !config.interactive;
 
     if (config.interactive && config.target != Target::ActiveWindow && config.target != Target::Fullscreen) {
         parser.showMessageAndExit(QCommandLineParser::MessageType::Error,
@@ -1574,10 +1598,10 @@ static Config parseConfig(QApplication &app)
     } else if (parser.isSet(stdoutOption)) {
         config.output = Output::Stdout;
         config.chooseOutput = false;
-    } else if (parser.isSet(autosaveOption) || parser.isSet(configuredOption)) {
+    } else if (parser.isSet(autosaveOption) || configuredCapture) {
         config.output = Output::Autosave;
         config.chooseOutput = false;
-        if (parser.isSet(configuredOption))
+        if (configuredCapture)
             config.copyToClipboard = parser.isSet(clipboardOption) || obj.value(QStringLiteral("copy_to_clipboard")).toBool(true);
     } else if (parser.isSet(clipboardOption)) {
         config.output = Output::Clipboard;
@@ -1611,6 +1635,7 @@ int main(int argc, char **argv)
         config.screenName = monitorUnderCursor();
         if (config.screenName.isEmpty()) {
             std::fprintf(stderr, "kwinshot: could not determine the monitor under the cursor; check kdotool getmouselocation\n");
+            QMessageBox::warning(nullptr, QStringLiteral("KWinShot"), QStringLiteral("Could not determine the monitor under the cursor. Run kdotool getmouselocation --shell in a terminal to diagnose."));
             return 1;
         }
     }
@@ -1681,8 +1706,15 @@ int main(int argc, char **argv)
     }
 
     if (image.isNull()) {
+        if (config.output == Output::Autosave)
+            QMessageBox::warning(nullptr, QStringLiteral("KWinShot"), QStringLiteral("KWin did not return a screenshot. Run kwinshot region --capture --debug in a terminal to diagnose."));
         return 1;
     }
 
-    return writeOutput(image, config) ? 0 : 1;
+    if (!writeOutput(image, config)) {
+        if (config.output == Output::Autosave)
+            QMessageBox::warning(nullptr, QStringLiteral("KWinShot"), QStringLiteral("Could not save the screenshot or copy it to the clipboard. Check the save directory and run the capture with --debug in a terminal.\n\nSave directory: ") + config.autosaveDir);
+        return 1;
+    }
+    return 0;
 }

@@ -13,7 +13,7 @@ X-KDE-GlobalAccel-CommandShortcut=true
 
 [Desktop Action RegionScreenshot]
 Name=Capture Rectangular Region
-Exec=/usr/local/bin/kwinshot region
+Exec=/usr/local/bin/kwinshot region --capture
 X-KDE-Shortcuts=Meta+Shift+Print
 
 [Desktop Action ActiveWindowScreenshot]
@@ -23,7 +23,7 @@ X-KDE-Shortcuts=Meta+Print
 
 [Desktop Action CurrentScreenScreenshot]
 Name=Capture Current Screen
-Exec=/usr/local/bin/kwinshot fullscreen
+Exec=/usr/local/bin/kwinshot fullscreen --capture
 X-KDE-Shortcuts=Shift+Print
 
 [Desktop Action WorkspaceScreenshot]
