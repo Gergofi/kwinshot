@@ -203,3 +203,8 @@ Both configured shortcuts use the same saved output preferences. The fullscreen 
 ### Capture troubleshooting
 
 Bare `kwinshot region` and `kwinshot fullscreen` now also use the saved output preferences, so previously registered KDE actions work with autosave. For explicit clipboard-only capture use `--clipboard`. Cursor-monitor lookup uses KWin's output name where available, with a fallback to shell-format cursor coordinates. A single connected monitor needs no cursor query. Capture and output failures now display an error dialog for autosave modes. To test, run `kwinshot region --capture --print-path --debug` and `kwinshot fullscreen --capture --print-path --debug` in a terminal.
+
+
+### Capture feedback sound
+
+A quiet, original 110 ms confirmation sound plays after a screenshot is successfully saved or copied to the clipboard. Cancelling a capture or failing before output does not play it. Raw PNG stdout stays silent. The sound is enabled by default; disable **Play a sound after capture** in `kwinshot --settings`, or set `"capture_sound": false` in config.json. The settings dialog also includes a Preview sound button. Playback uses `pw-play` (PipeWire) or `paplay` (PulseAudio compatibility); if neither is installed, captures still work without sound. On Arch/CachyOS, `pipewire-audio` provides `pw-play` on current installations (check with `command -v pw-play`). No audio files are downloaded.

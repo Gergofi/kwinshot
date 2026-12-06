@@ -1,5 +1,7 @@
 #include <QApplication>
 #include <QBuffer>
+#include <QDataStream>
+#include <QTemporaryFile>
 #include <QByteArray>
 #include <QColor>
 #include <QCommandLineOption>
@@ -88,6 +90,7 @@ struct Config {
     QString screenName;
     bool cursorMonitor = false;
     bool copyToClipboard = false;
+    bool captureSound = true;
     bool printPath = false;
     bool includeCursor = false;
     bool includeDecoration = false;
@@ -469,6 +472,55 @@ static bool writeClipboard(const QByteArray &png)
     return true;
 }
 
+// An original, quiet 110 ms confirmation tone. No downloaded sound files
+// or extra Qt modules are required; playback uses the desktop audio server.
+static void playCaptureSound()
+{
+    QString player = QStandardPaths::findExecutable(QStringLiteral("pw-play"));
+    if (player.isEmpty())
+        player = QStandardPaths::findExecutable(QStringLiteral("paplay"));
+    if (player.isEmpty()) {
+        std::fprintf(stderr, "kwinshot: capture sound unavailable (install pw-play or paplay)\n");
+        return;
+    }
+
+    constexpr int rate = 24000;
+    constexpr int samples = 2640;
+    constexpr double pi = 3.14159265358979323846;
+    QByteArray wav;
+    QDataStream out(&wav, QIODevice::WriteOnly);
+    out.setByteOrder(QDataStream::LittleEndian);
+    out.writeRawData("RIFF", 4);
+    out << quint32(36 + samples * 2);
+    out.writeRawData("WAVEfmt ", 8);
+    out << quint32(16) << quint16(1) << quint16(1) << quint32(rate)
+        << quint32(rate * 2) << quint16(2) << quint16(16);
+    out.writeRawData("data", 4);
+    out << quint32(samples * 2);
+    for (int i = 0; i < samples; ++i) {
+        const double t = double(i) / rate;
+        const double attack = qMin(1.0, t / 0.004);
+        const double decay = std::exp(-t * 35.0) * qMin(1.0, (0.11 - t) / 0.01);
+        const double tone = 0.72 * std::sin(2 * pi * 950 * t)
+                          + 0.28 * std::sin(2 * pi * 1450 * t);
+        out << qint16(5000.0 * attack * decay * tone);
+    }
+
+    QTemporaryFile file(QDir::temp().filePath(QStringLiteral("kwinshot-sound-XXXXXX.wav")));
+    if (!file.open() || file.write(wav) != wav.size() || !file.flush())
+        return;
+    file.close();
+
+    QProcess process;
+    process.setStandardOutputFile(QProcess::nullDevice());
+    process.setStandardErrorFile(QProcess::nullDevice());
+    process.start(player, {file.fileName()});
+    if (process.waitForStarted(500) && !process.waitForFinished(1500)) {
+        process.kill();
+        process.waitForFinished(500);
+    }
+}
+
 static bool writeOutput(const QImage &image, const Config &config)
 {
     if (config.output == Output::Clipboard) {
@@ -476,7 +528,9 @@ static bool writeOutput(const QImage &image, const Config &config)
         if (png.isEmpty()) {
             return false;
         }
-        return writeClipboard(png);
+        const bool ok = writeClipboard(png);
+        if (ok && config.captureSound) playCaptureSound();
+        return ok;
     }
 
     if (config.output == Output::Stdout) {
@@ -530,6 +584,8 @@ static bool writeOutput(const QImage &image, const Config &config)
         std::fprintf(stderr, "kwinshot: failed to finalize output file: %s\n", qPrintable(file.errorString()));
         return false;
     }
+
+    if (config.captureSound) playCaptureSound();
 
     if (config.copyToClipboard) {
         if (!writeClipboard(png)) {
@@ -693,7 +749,7 @@ static QString autosavePath(const Config &config)
     return {};
 }
 
-static bool saveImageWithDialog(const QImage &image)
+static bool saveImageWithDialog(const QImage &image, bool captureSound)
 {
     const QString filePath = QFileDialog::getSaveFileName(
         nullptr,
@@ -725,6 +781,7 @@ static bool saveImageWithDialog(const QImage &image)
         return false;
     }
 
+    if (captureSound) playCaptureSound();
     if (!writeClipboard(png)) {
         std::fprintf(stderr, "kwinshot: saved screenshot, but failed to copy it to clipboard\n");
     }
@@ -1191,6 +1248,7 @@ static QJsonObject defaultSettings()
         {QStringLiteral("filename_template"), QStringLiteral("{app}_{random}")},
         {QStringLiteral("random_length"), 10},
         {QStringLiteral("copy_to_clipboard"), true},
+        {QStringLiteral("capture_sound"), true},
         {QStringLiteral("freeze_screen"), true},
         {QStringLiteral("include_cursor"), false},
         {QStringLiteral("delay_ms"), 40},
@@ -1239,6 +1297,15 @@ static int showSettings(QApplication &app)
     target->setCurrentIndex(2);
     auto *clipboard = new QCheckBox(QStringLiteral("Copy saved screenshots to clipboard"), &dialog);
     form->addRow(clipboard);
+    auto *sound = new QCheckBox(QStringLiteral("Play a sound after capture"), &dialog);
+    auto *testSound = new QPushButton(QStringLiteral("Preview sound"), &dialog);
+    auto *soundRow = new QWidget(&dialog);
+    auto *soundLayout = new QHBoxLayout(soundRow);
+    soundLayout->setContentsMargins(0, 0, 0, 0);
+    soundLayout->addWidget(sound, 1);
+    soundLayout->addWidget(testSound);
+    form->addRow(soundRow);
+    QObject::connect(testSound, &QPushButton::clicked, &dialog, []() { playCaptureSound(); });
     auto *freeze = new QCheckBox(QStringLiteral("Freeze screen during region selection"), &dialog);
     form->addRow(freeze);
     auto *cursor = new QCheckBox(QStringLiteral("Include mouse cursor"), &dialog);
@@ -1287,6 +1354,7 @@ static int showSettings(QApplication &app)
         filename->setText(value(QStringLiteral("filename_template")).toString());
         length->setValue(value(QStringLiteral("random_length")).toInt(10));
         clipboard->setChecked(value(QStringLiteral("copy_to_clipboard")).toBool(true));
+        sound->setChecked(value(QStringLiteral("capture_sound")).toBool(true));
         freeze->setChecked(value(QStringLiteral("freeze_screen")).toBool(true));
         cursor->setChecked(value(QStringLiteral("include_cursor")).toBool(false));
         delay->setValue(value(QStringLiteral("delay_ms")).toInt(40));
@@ -1323,6 +1391,7 @@ static int showSettings(QApplication &app)
         obj.insert(QStringLiteral("filename_template"), name);
         obj.insert(QStringLiteral("random_length"), length->value());
         obj.insert(QStringLiteral("copy_to_clipboard"), clipboard->isChecked());
+        obj.insert(QStringLiteral("capture_sound"), sound->isChecked());
         obj.insert(QStringLiteral("freeze_screen"), freeze->isChecked());
         obj.insert(QStringLiteral("include_cursor"), cursor->isChecked());
         obj.insert(QStringLiteral("delay_ms"), delay->value());
@@ -1424,6 +1493,7 @@ static Config parseConfig(QApplication &app)
             config.folderTemplate = QStringLiteral("yyyy-MM");
         config.randomLength = qBound(1, obj.value(QStringLiteral("random_length")).toInt(10), 64);
     }
+    config.captureSound = obj.value(QStringLiteral("capture_sound")).toBool(true);
     config.borderColor = defaultBorderColor(app);
     config.freeze = obj.value(QStringLiteral("freeze_screen")).toBool(true) && !parser.isSet(noFreezeOption);
     config.includeCursor = obj.value(QStringLiteral("include_cursor")).toBool(false) || parser.isSet(includeCursorOption);
@@ -1701,7 +1771,7 @@ int main(int argc, char **argv)
             if (image.isNull()) {
                 return 1;
             }
-            return saveImageWithDialog(image) ? 0 : 1;
+            return saveImageWithDialog(image, config.captureSound) ? 0 : 1;
         }
     }
 
