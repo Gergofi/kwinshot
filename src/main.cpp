@@ -509,35 +509,56 @@ static bool writeClipboard(const QByteArray &png, const QString &mime = QStringL
 
 // An original, quiet 110 ms confirmation tone. No downloaded sound files
 // or extra Qt modules are required; playback uses the desktop audio server.
-static void playCaptureSound(int volume = 50, const QString &style = QStringLiteral("soft"), const QString &custom = {})
+static bool playAudioFile(const QString &path, int volume, QString *error)
 {
-    if (volume <= 0) return;
-    QString player = QStandardPaths::findExecutable(QStringLiteral("pw-play"));
-    if (player.isEmpty())
-        player = QStandardPaths::findExecutable(QStringLiteral("paplay"));
-    if (player.isEmpty()) {
-        std::fprintf(stderr, "kwinshot: capture sound unavailable (install pw-play or paplay)\n");
-        return;
-    }
-
-    if (style == QStringLiteral("custom") && QFileInfo(custom).isFile()) {
+    QStringList errors;
+    for (const QString &name : {QStringLiteral("pw-play"), QStringLiteral("paplay")}) {
+        const QString player = QStandardPaths::findExecutable(name);
+        if (player.isEmpty()) continue;
         QProcess process;
         QStringList args;
-        if (QFileInfo(player).fileName() == QStringLiteral("pw-play"))
-            args << QStringLiteral("--volume") << QString::number(volume / 100.0);
+        if (name == QStringLiteral("pw-play"))
+            args << QStringLiteral("--volume=") + QString::number(volume / 100.0, 'f', 3);
         else
             args << QStringLiteral("--volume=") + QString::number(volume * 65536 / 100);
-        args << custom;
+        args << path;
         process.start(player, args);
-        if (process.waitForStarted(500) && !process.waitForFinished(3000)) {
+        if (process.waitForStarted(1000) && process.waitForFinished(5000) &&
+            process.exitStatus() == QProcess::NormalExit && process.exitCode() == 0)
+            return true;
+        if (process.state() != QProcess::NotRunning) {
             process.kill();
             process.waitForFinished(500);
         }
-        return;
+        errors << name + QStringLiteral(": ") + QString::fromUtf8(process.readAllStandardError()).trimmed()
+            + QStringLiteral(" ") + process.errorString();
     }
+    const QString message = errors.isEmpty() ? QStringLiteral("Install pw-play or paplay.") : errors.join(QStringLiteral("\n"));
+    if (error) *error = message;
+    std::fprintf(stderr, "kwinshot: audio playback failed: %s\n", qPrintable(message));
+    return false;
+}
+
+static bool playCaptureSound(int volume = 50, const QString &style = QStringLiteral("soft"),
+                             const QString &custom = {}, QString *error = nullptr)
+{
+    volume = qBound(0, volume, 100);
+    if (volume == 0) return true;
+    if (style == QStringLiteral("custom")) {
+        const QString path = QFileInfo(custom).absoluteFilePath();
+        if (!QFileInfo(path).isFile()) {
+            if (error) *error = QStringLiteral("Choose an existing WAV file.");
+            return false;
+        }
+        return playAudioFile(path, volume, error);
+    }
+
     constexpr int rate = 24000;
-    constexpr int samples = 2640;
     constexpr double pi = 3.14159265358979323846;
+    const bool shutter = style == QStringLiteral("shutter");
+    const bool chime = style == QStringLiteral("chime");
+    const double duration = shutter ? 0.095 : chime ? 0.24 : 0.11;
+    const int samples = int(rate * duration);
     QByteArray wav;
     QDataStream out(&wav, QIODevice::WriteOnly);
     out.setByteOrder(QDataStream::LittleEndian);
@@ -548,29 +569,35 @@ static void playCaptureSound(int volume = 50, const QString &style = QStringLite
         << quint32(rate * 2) << quint16(2) << quint16(16);
     out.writeRawData("data", 4);
     out << quint32(samples * 2);
+    quint32 noise = 1234567;
     for (int i = 0; i < samples; ++i) {
         const double t = double(i) / rate;
-        const double attack = qMin(1.0, t / 0.004);
-        const double decay = std::exp(-t * 35.0) * qMin(1.0, (0.11 - t) / 0.01);
-        const double tone = 0.72 * std::sin(2 * pi * 950 * t)
-                          + 0.28 * std::sin(2 * pi * 1450 * t);
-        const double wave = style == QStringLiteral("shutter") ? 0.6 * std::sin(2 * pi * 1800 * t) + 0.4 * std::sin(2 * pi * 3100 * t) : style == QStringLiteral("chime") ? std::sin(2 * pi * 1250 * t) : tone;
-        out << qint16(5000.0 * (volume / 50.0) * attack * decay * wave);
+        double sample;
+        if (shutter) {
+            noise = noise * 1664525u + 1013904223u;
+            const double n = (double(noise >> 16) / 32767.5) - 1.0;
+            const double envelope = std::exp(-t * 95) + (t >= 0.035 ? 0.65 * std::exp(-(t - 0.035) * 110) : 0.0);
+            sample = 0.7 * n * envelope + 0.3 * std::sin(2 * pi * 420 * t) * envelope;
+        } else if (chime) {
+            const double offset = t >= 0.09 ? t - 0.09 : t;
+            const double freq = t >= 0.09 ? 1568.0 : 1046.5;
+            sample = std::sin(2 * pi * freq * offset) * qMin(1.0, offset / 0.004) * std::exp(-offset * 17);
+        } else {
+            sample = (0.72 * std::sin(2 * pi * 950 * t) + 0.28 * std::sin(2 * pi * 1450 * t))
+                * qMin(1.0, t / 0.004) * std::exp(-t * 35);
+        }
+        sample *= qBound(0.0, (duration - t) / 0.008, 1.0);
+        // Apply built-in gain in the samples, independent of server stream-volume policy.
+        const double gain = std::pow(volume / 100.0, 1.5);
+        out << qint16(qBound(-32767.0, 14000.0 * gain * sample, 32767.0));
     }
-
     QTemporaryFile file(QDir::temp().filePath(QStringLiteral("kwinshot-sound-XXXXXX.wav")));
-    if (!file.open() || file.write(wav) != wav.size() || !file.flush())
-        return;
-    file.close();
-
-    QProcess process;
-    process.setStandardOutputFile(QProcess::nullDevice());
-    process.setStandardErrorFile(QProcess::nullDevice());
-    process.start(player, {file.fileName()});
-    if (process.waitForStarted(500) && !process.waitForFinished(1500)) {
-        process.kill();
-        process.waitForFinished(500);
+    if (!file.open() || file.write(wav) != wav.size() || !file.flush()) {
+        if (error) *error = QStringLiteral("Could not create temporary audio file.");
+        return false;
     }
+    file.close();
+    return playAudioFile(file.fileName(), 100, error);
 }
 
 static QString localScreenshotDir()
@@ -639,6 +666,20 @@ static bool mirrorFile(const QString &source, const QString &destination, const 
     return output.commit();
 }
 
+static QString mirrorRecordPath(const QString &source)
+{
+    const QByteArray id = QCryptographicHash::hash(QDir::cleanPath(source).toUtf8(), QCryptographicHash::Sha256).toHex();
+    return QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation) + QStringLiteral("/mirror-records/") + QString::fromLatin1(id) + QStringLiteral(".json");
+}
+
+static bool removeVerifiedMirror(const QString &destination, const QString &mount, const QByteArray &hash)
+{
+    if (!QDir::isAbsolutePath(destination) || !mountAvailable(mount) || hash.isEmpty()) return false;
+    if (!QFileInfo::exists(destination)) return true;
+    if (!QFileInfo(destination).isFile() || QFileInfo(destination).isSymLink() || fileHash(destination) != hash) return false;
+    return mountAvailable(mount) && QFile::remove(destination);
+}
+
 static int retryPendingCopies()
 {
     QDir dir(queueDir());
@@ -651,32 +692,104 @@ static int retryPendingCopies()
         const QString source = obj.value(QStringLiteral("source")).toString();
         const QString destination = obj.value(QStringLiteral("destination")).toString();
         const QString mount = obj.value(QStringLiteral("mount")).toString();
-        if (QDir::isAbsolutePath(source) && QDir::isAbsolutePath(destination) &&
-            mirrorFile(source, destination, mount))
+        if (obj.value(QStringLiteral("operation")).toString() == QStringLiteral("delete")) {
+            if (removeVerifiedMirror(destination, mount, QByteArray::fromHex(obj.value(QStringLiteral("sha256")).toString().toLatin1())))
+                QFile::remove(job);
+        } else if (QDir::isAbsolutePath(source) && QDir::isAbsolutePath(destination) &&
+            mirrorFile(source, destination, mount)) {
             QFile::remove(job);
+        }
     }
     return 0;
 }
 
-static bool pendingSource(const QString &path)
-{
-    QDir dir(queueDir());
-    for (const QString &name : dir.entryList({QStringLiteral("*.json")}, QDir::Files))
-        if (loadJsonFile(dir.filePath(name)).value(QStringLiteral("source")).toString() == path)
-            return true;
-    return false;
-}
+static QJsonObject readSettings();
 
 static void deleteScreenshot(const QString &path, QWidget *parent = nullptr)
 {
-    if (pendingSource(path)) {
-        QMessageBox::warning(parent, QStringLiteral("KWinShot"), QStringLiteral("This screenshot still has a pending second copy."));
+    if (!QFileInfo(path).isFile() || QFileInfo(path).isSymLink()) return;
+    if (QMessageBox::question(parent, QStringLiteral("Delete screenshot?"),
+        QStringLiteral("Move the local screenshot to the trash, permanently delete its matching second copy (if configured), and cancel pending copies?\n\n") + path) != QMessageBox::Yes)
+        return;
+
+    QDir dir(queueDir());
+    if (!QDir().mkpath(dir.absolutePath())) {
+        QMessageBox::warning(parent, QStringLiteral("KWinShot"), QStringLiteral("Could not access copy queue. Nothing was deleted."));
         return;
     }
-    if (QMessageBox::question(parent, QStringLiteral("Delete screenshot?"),
-        QStringLiteral("Move this screenshot to the trash?\n") + path) == QMessageBox::Yes &&
-        !QFile::moveToTrash(path))
-        QMessageBox::warning(parent, QStringLiteral("KWinShot"), QStringLiteral("Could not move the screenshot to the trash."));
+    QLockFile lock(dir.filePath(QStringLiteral(".lock")));
+    if (!lock.tryLock(2000)) {
+        QMessageBox::warning(parent, QStringLiteral("KWinShot"), QStringLiteral("A second copy is being processed. Try deleting again in a moment."));
+        return;
+    }
+
+    const QByteArray hash = fileHash(path);
+    if (hash.isEmpty()) {
+        QMessageBox::warning(parent, QStringLiteral("KWinShot"), QStringLiteral("Could not read the screenshot. Nothing was deleted."));
+        return;
+    }
+    QList<QJsonObject> mirrors;
+    QStringList copyJobs;
+    const QString recordPath = mirrorRecordPath(path);
+    const QJsonObject record = loadJsonFile(recordPath);
+    if (record.value(QStringLiteral("source")).toString() == path) mirrors.append(record);
+    for (const QString &name : dir.entryList({QStringLiteral("*.json")}, QDir::Files)) {
+        const QString job = dir.filePath(name);
+        const QJsonObject obj = loadJsonFile(job);
+        if (obj.value(QStringLiteral("source")).toString() == path &&
+            obj.value(QStringLiteral("operation")).toString() != QStringLiteral("delete")) {
+            mirrors.append(obj);
+            copyJobs.append(job);
+        }
+    }
+    // Older captures predate persistent mirror metadata. Infer the matching
+    // path only within the currently configured primary root and verify bytes.
+    if (mirrors.isEmpty()) {
+        const QJsonObject settings = readSettings();
+        const QString root = QDir(expandHomePath(settings.value(QStringLiteral("save_directory")).toString(localScreenshotDir()))).absolutePath();
+        const QString secondary = expandHomePath(settings.value(QStringLiteral("secondary_directory")).toString());
+        const QString relative = QDir(root).relativeFilePath(path);
+        if (QDir::isAbsolutePath(secondary) && relative != QStringLiteral("..") &&
+            !relative.startsWith(QStringLiteral("../")) && !QDir::isAbsolutePath(relative)) {
+            mirrors.append(QJsonObject{{QStringLiteral("source"), path},
+                {QStringLiteral("destination"), QDir(secondary).filePath(relative)},
+                {QStringLiteral("mount"), expandHomePath(settings.value(QStringLiteral("secondary_mount")).toString())}});
+        }
+    }
+
+    if (!QFile::moveToTrash(path)) {
+        QMessageBox::warning(parent, QStringLiteral("KWinShot"), QStringLiteral("Could not move the local screenshot to the trash. Second copies were not deleted."));
+        return;
+    }
+    // The local source no longer exists, so a failed queue removal cannot
+    // recreate the screenshot. The lock prevents a concurrent copy.
+    for (const QString &job : copyJobs) QFile::remove(job);
+    QStringList seen;
+    bool queued = false, failed = false;
+    for (const QJsonObject &mirror : mirrors) {
+        const QString destination = mirror.value(QStringLiteral("destination")).toString();
+        const QString mount = mirror.value(QStringLiteral("mount")).toString();
+        if (!QDir::isAbsolutePath(destination) || QDir::cleanPath(destination) == QDir::cleanPath(path) || seen.contains(destination)) continue;
+        seen.append(destination);
+        if (removeVerifiedMirror(destination, mount, hash)) continue;
+        if (mountAvailable(mount) && QFileInfo::exists(destination) && fileHash(destination) != hash) {
+            failed = true; // never remove an unrelated file with the same name
+            continue;
+        }
+        const QString job = dir.filePath(QUuid::createUuid().toString(QUuid::WithoutBraces) + QStringLiteral(".json"));
+        if (saveJsonFile(job, {{QStringLiteral("operation"), QStringLiteral("delete")},
+                {QStringLiteral("destination"), destination}, {QStringLiteral("mount"), mount},
+                {QStringLiteral("sha256"), QString::fromLatin1(hash.toHex())}}))
+            queued = true;
+        else failed = true;
+    }
+    if (!failed) QFile::remove(recordPath);
+    if (failed || queued) {
+        QString detail = QStringLiteral("Local screenshot moved to trash.");
+        if (queued) detail += QStringLiteral("\nSecond-copy deletion queued for retry when storage is available.");
+        if (failed) detail += QStringLiteral("\nA second copy could not be deleted or did not match the original. Check it manually.");
+        QMessageBox::information(parent, QStringLiteral("KWinShot"), detail);
+    }
 }
 
 static void openScreenshotFolder(const QString &path)
@@ -781,6 +894,8 @@ static bool writeOutput(const QImage &image, const Config &config)
         const QString relative = QDir(expandHomePath(config.autosaveDir)).relativeFilePath(path);
         const QString dest = QDir(expandHomePath(config.secondaryDir)).filePath(relative);
         if (QDir::cleanPath(path) != QDir::cleanPath(dest)) {
+            if (!saveJsonFile(mirrorRecordPath(path), {{QStringLiteral("source"), path}, {QStringLiteral("destination"), dest}, {QStringLiteral("mount"), config.secondaryMount}}))
+                std::fprintf(stderr, "kwinshot: could not record secondary destination\n");
             if (config.retryCopies) {
                 const QString job = QDir(queueDir()).filePath(QUuid::createUuid().toString(QUuid::WithoutBraces) + QStringLiteral(".json"));
                 if (saveJsonFile(job, {{QStringLiteral("source"), path}, {QStringLiteral("destination"), dest},
@@ -1667,7 +1782,9 @@ static int showSettings(QApplication &app)
         if (!path.isEmpty()) soundFile->setText(path);
     });
     QObject::connect(testSound, &QPushButton::clicked, &dialog, [&]() {
-        playCaptureSound(volume->value(), soundStyle->currentData().toString(), soundFile->text());
+        QString error;
+        if (!playCaptureSound(volume->value(), soundStyle->currentData().toString(), soundFile->text(), &error))
+            QMessageBox::warning(&dialog, QStringLiteral("Sound preview failed"), error);
     });
     auto *notifications = new QCheckBox(QStringLiteral("Show desktop notification after saving"), &dialog);
     form->addRow(notifications);

@@ -228,3 +228,8 @@ Settings tabs: General (startup/tray/history), Saving (primary/secondary, filena
 Optional Arch/CachyOS packages: `sudo pacman -S --needed libnotify qt6-imageformats tesseract tesseract-data-eng`. For Hungarian OCR add `tesseract-data-hun`, and choose `eng+hun` in Advanced. OCR is offline, copies text without saving an image, and can be launched with `kwinshot region --ocr` or the new KDE shortcut action. Notifications use notify-send with Open, Open folder and Delete (trash with confirmation). History scans the current primary folder, with thumbnail previews, inferred app filter, search, date and open/copy/delete actions. The newest 300 matching entries are displayed; deletion is blocked while a copy is queued. No built-in screenshot editor.
 
 PNG compression (0–9) is configurable independently of lossy quality. Advanced also includes an optional debug output setting. All settings are local; debug output goes to stderr, not an uploaded log.
+
+
+### Sound and mirrored deletion fix
+
+Built-in sounds now use distinct waveforms, sample-level volume control and audio-player fallback. Custom WAV playback honors the selected volume; failed previews show the audio backend error. Save settings to apply them to subsequent captures. Delete in history or notifications confirms before moving the local screenshot to trash and permanently removing a byte-identical secondary copy. Offline secondary deletion is queued and retried by the tray worker. Pending copy jobs are canceled under the same queue lock. New captures retain their original mirror path; older ones use the current configured mirror path if no queued job exists. Unrelated or modified secondary files are never intentionally removed. Restart the tray after updating to use the new retry worker.
