@@ -1,13 +1,13 @@
 [Desktop Entry]
 Exec=/usr/local/bin/kwinshot --settings
-Icon=kwinshot
+Icon=camera-photo
 Name=KWinShot
 NoDisplay=false
 StartupNotify=false
 Type=Application
 Categories=Utility;
 Keywords=screenshot;capture;wayland;kwin;
-Actions=RegionScreenshot;ActiveWindowScreenshot;CurrentScreenScreenshot;WorkspaceScreenshot;RegionClipboardScreenshot;RegionAutosaveScreenshot;ConfiguredRegionScreenshot;Settings;
+Actions=RegionScreenshot;ActiveWindowScreenshot;CurrentScreenScreenshot;WorkspaceScreenshot;RegionClipboardScreenshot;RegionAutosaveScreenshot;ConfiguredRegionScreenshot;Settings;Tray;
 X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2
 X-KDE-GlobalAccel-CommandShortcut=true
 
@@ -47,3 +47,7 @@ X-KDE-Shortcuts=Ctrl+Print
 [Desktop Action Settings]
 Name=Settings
 Exec=/usr/local/bin/kwinshot --settings
+
+[Desktop Action Tray]
+Name=Show System Tray Icon
+Exec=/usr/local/bin/kwinshot --tray

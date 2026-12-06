@@ -208,3 +208,10 @@ Bare `kwinshot region` and `kwinshot fullscreen` now also use the saved output p
 ### Capture feedback sound
 
 A quiet, original 110 ms confirmation sound plays after a screenshot is successfully saved or copied to the clipboard. Cancelling a capture or failing before output does not play it. Raw PNG stdout stays silent. The sound is enabled by default; disable **Play a sound after capture** in `kwinshot --settings`, or set `"capture_sound": false` in config.json. The settings dialog also includes a Preview sound button. Playback uses `pw-play` (PipeWire) or `paplay` (PulseAudio compatibility); if neither is installed, captures still work without sound. On Arch/CachyOS, `pipewire-audio` provides `pw-play` on current installations (check with `command -v pw-play`). No audio files are downloaded.
+
+
+### System tray and login startup
+
+Open `kwinshot --settings` and enable **Start KWinShot in the system tray at login**, then Save. This creates a standard per-user KDE autostart entry at `~/.config/autostart/net.local.kwinshot-tray.desktop` (or under `$XDG_CONFIG_HOME`). It also launches the tray immediately. Startup is disabled by default; unchecking and saving removes the entry without stopping an already running tray. You can manually launch it using **Show tray icon now**, the desktop action, or `kwinshot --tray`.
+
+Right-click the camera icon to capture the cursor monitor, a region, or all monitors; open settings or the screenshots folder; or quit the tray. Clicking the icon opens settings on desktops that send click activation. Tray captures use the same output settings as keyboard captures. No extra dependencies. The tray uses a separate instance lock, and quitting it does not disable KDE shortcuts or login startup. KDE may put the icon in the hidden-items area. Before uninstalling, disable startup and quit the tray, or remove the autostart entry manually.

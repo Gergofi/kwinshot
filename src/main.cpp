@@ -42,6 +42,13 @@
 #include <QMessageBox>
 #include <QColorDialog>
 #include <QComboBox>
+#include <QSystemTrayIcon>
+#include <QMenu>
+#include <QStyle>
+#include <QTimer>
+#include <QDesktopServices>
+#include <QUrl>
+#include <QAction>
 #include <QSaveFile>
 #include <QScreen>
 #include <QStandardPaths>
@@ -1240,6 +1247,47 @@ static QJsonObject readSettings()
     return QJsonDocument::fromJson(file.readAll()).object();
 }
 
+static QString autostartPath()
+{
+    return QStandardPaths::writableLocation(QStandardPaths::ConfigLocation)
+        + QStringLiteral("/autostart/net.local.kwinshot-tray.desktop");
+}
+
+static bool autostartEnabled()
+{
+    QFile file(autostartPath());
+    if (!file.open(QIODevice::ReadOnly))
+        return false;
+    const QByteArray data = file.readAll();
+    return !data.contains("Hidden=true") && !data.contains("X-GNOME-Autostart-enabled=false");
+}
+
+static bool setAutostart(bool enabled)
+{
+    const QString path = autostartPath();
+    if (!enabled)
+        return !QFile::exists(path) || QFile::remove(path);
+
+    if (!QDir().mkpath(QFileInfo(path).absolutePath()))
+        return false;
+    QSaveFile file(path);
+    const QByteArray entry = "[Desktop Entry]\n"
+        "Type=Application\n"
+        "Name=KWinShot Tray\n"
+        "Comment=Start KWinShot in the system tray\n"
+        "Exec=/usr/local/bin/kwinshot --tray\n"
+        "Icon=camera-photo\n"
+        "Terminal=false\n"
+        "StartupNotify=false\n"
+        "OnlyShowIn=KDE;\n";
+    return file.open(QIODevice::WriteOnly) && file.write(entry) == entry.size() && file.commit();
+}
+
+static bool launchTray()
+{
+    return QProcess::startDetached(QCoreApplication::applicationFilePath(), {QStringLiteral("--tray")});
+}
+
 static QJsonObject defaultSettings()
 {
     return {
@@ -1260,7 +1308,7 @@ static int showSettings(QApplication &app)
 {
     QDialog dialog;
     dialog.setWindowTitle(QStringLiteral("KWinShot Settings"));
-    dialog.resize(640, 440);
+    dialog.resize(640, 520);
     auto *layout = new QVBoxLayout(&dialog);
     auto *form = new QFormLayout;
     layout->addLayout(form);
@@ -1323,6 +1371,14 @@ static int showSettings(QApplication &app)
     colorLayout->addWidget(color, 1);
     colorLayout->addWidget(pickColor);
     form->addRow(QStringLiteral("Selection border:"), colorRow);
+    auto *autostart = new QCheckBox(QStringLiteral("Start KWinShot in the system tray at login"), &dialog);
+    auto *startTray = new QPushButton(QStringLiteral("Show tray icon now"), &dialog);
+    form->addRow(autostart);
+    form->addRow(startTray);
+    QObject::connect(startTray, &QPushButton::clicked, &dialog, [&]() {
+        if (!launchTray())
+            QMessageBox::warning(&dialog, QStringLiteral("KWinShot"), QStringLiteral("Could not launch the tray process."));
+    });
     auto *shortcut = new QLabel(QStringLiteral("Print Screen: monitor under the cursor\nCtrl+Print Screen: rectangular region\nChange shortcuts in KDE System Settings > Keyboard > Shortcuts > KWinShot."), &dialog);
     shortcut->setWordWrap(true);
     layout->addWidget(shortcut);
@@ -1375,7 +1431,7 @@ static int showSettings(QApplication &app)
         const QColor chosen = QColorDialog::getColor(color->text().isEmpty() ? defaultBorderColor(app) : QColor(color->text()), &dialog);
         if (chosen.isValid()) color->setText(chosen.name());
     });
-    QObject::connect(buttons->button(QDialogButtonBox::RestoreDefaults), &QPushButton::clicked, &dialog, [&]() { populate(defaultSettings()); });
+    QObject::connect(buttons->button(QDialogButtonBox::RestoreDefaults), &QPushButton::clicked, &dialog, [&]() { populate(defaultSettings()); autostart->setChecked(false); });
     QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, [&]() {
         const QString path = expandHomePath(directory->text().trimmed());
@@ -1404,11 +1460,72 @@ static int showSettings(QApplication &app)
             QMessageBox::critical(&dialog, QStringLiteral("Cannot save settings"), QStringLiteral("Could not write ") + settingsPath());
             return;
         }
+        if (!setAutostart(autostart->isChecked())) {
+            QMessageBox::warning(&dialog, QStringLiteral("KWinShot"), QStringLiteral("Capture settings were saved, but the login startup entry could not be updated."));
+            return;
+        }
+        if (autostart->isChecked() && !launchTray())
+            QMessageBox::warning(&dialog, QStringLiteral("KWinShot"), QStringLiteral("Login startup was enabled, but the tray process could not be launched now."));
         dialog.accept();
     });
     populate(readSettings());
+    autostart->setChecked(autostartEnabled());
     dialog.exec();
     return 0;
+}
+
+static int runTray(QApplication &app)
+{
+    // Do not share the screenshot lock: keyboard shortcuts and tray captures
+    // are short-lived separate processes, even while the tray is running.
+    QLockFile trayLock(instanceLockPath() + QStringLiteral(".tray"));
+    if (!trayLock.tryLock(0))
+        return 0;
+
+    app.setQuitOnLastWindowClosed(false);
+    const QIcon icon = QIcon::fromTheme(QStringLiteral("camera-photo"),
+        app.style()->standardIcon(QStyle::SP_DesktopIcon));
+    QSystemTrayIcon tray(icon);
+    tray.setToolTip(QStringLiteral("KWinShot"));
+    QMenu menu;
+
+    auto launch = [](const QStringList &arguments) {
+        if (!QProcess::startDetached(QCoreApplication::applicationFilePath(), arguments))
+            QMessageBox::warning(nullptr, QStringLiteral("KWinShot"), QStringLiteral("Could not launch KWinShot."));
+    };
+    auto capture = [&](const QString &target) {
+        // Give the tray menu a moment to close before capturing.
+        QTimer::singleShot(250, &tray, [launch, target]() {
+            launch({target, QStringLiteral("--capture")});
+        });
+    };
+
+    auto *monitor = menu.addAction(QStringLiteral("Capture monitor under cursor"));
+    auto *region = menu.addAction(QStringLiteral("Capture rectangular region"));
+    auto *workspace = menu.addAction(QStringLiteral("Capture all monitors"));
+    QObject::connect(monitor, &QAction::triggered, &tray, [&]() { capture(QStringLiteral("fullscreen")); });
+    QObject::connect(region, &QAction::triggered, &tray, [&]() { capture(QStringLiteral("region")); });
+    QObject::connect(workspace, &QAction::triggered, &tray, [&]() { capture(QStringLiteral("workspace")); });
+    menu.addSeparator();
+    auto *settings = menu.addAction(QStringLiteral("Settings"));
+    QObject::connect(settings, &QAction::triggered, &tray, [&]() { launch({QStringLiteral("--settings")}); });
+    auto *folder = menu.addAction(QStringLiteral("Open screenshots folder"));
+    QObject::connect(folder, &QAction::triggered, &tray, []() {
+        const QString path = expandHomePath(readSettings().value(QStringLiteral("save_directory"))
+            .toString(QStringLiteral("/mnt/share/Screenshots")));
+        if (!QDir(path).exists() || !QDesktopServices::openUrl(QUrl::fromLocalFile(path)))
+            QMessageBox::warning(nullptr, QStringLiteral("KWinShot"), QStringLiteral("Could not open screenshot directory: ") + path);
+    });
+    menu.addSeparator();
+    auto *quit = menu.addAction(QStringLiteral("Quit tray"));
+    QObject::connect(quit, &QAction::triggered, &app, &QApplication::quit);
+    tray.setContextMenu(&menu);
+    QObject::connect(&tray, &QSystemTrayIcon::activated, &tray, [&](QSystemTrayIcon::ActivationReason reason) {
+        if (reason == QSystemTrayIcon::Trigger || reason == QSystemTrayIcon::DoubleClick)
+            launch({QStringLiteral("--settings")});
+    });
+    tray.show();
+    return app.exec();
 }
 
 static Config parseConfig(QApplication &app)
@@ -1417,6 +1534,8 @@ static Config parseConfig(QApplication &app)
     parser.setApplicationDescription(QStringLiteral("Fast KWin-native screenshots."));
     parser.addHelpOption();
     parser.addVersionOption();
+    parser.addOption(QCommandLineOption(QStringLiteral("tray"), QStringLiteral("Show the system tray icon.")));
+    parser.addOption(QCommandLineOption(QStringLiteral("settings"), QStringLiteral("Open graphical settings.")));
     QCommandLineOption configuredOption(QStringLiteral("capture"), QStringLiteral("Capture using the saved GUI settings."));
     parser.addOption(configuredOption);
 
@@ -1689,6 +1808,9 @@ int main(int argc, char **argv)
     QCoreApplication::setApplicationName(QStringLiteral("kwinshot"));
     QCoreApplication::setApplicationVersion(QStringLiteral("0.1.0"));
     QGuiApplication::setDesktopFileName(QStringLiteral("net.local.kwinshot"));
+
+    if (app.arguments().size() == 2 && app.arguments().at(1) == QStringLiteral("--tray"))
+        return runTray(app);
 
     if (app.arguments().size() == 2 && app.arguments().at(1) == QStringLiteral("--settings"))
         return showSettings(app);
