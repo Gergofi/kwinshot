@@ -7,7 +7,7 @@ StartupNotify=false
 Type=Application
 Categories=Utility;
 Keywords=screenshot;capture;wayland;kwin;
-Actions=RegionScreenshot;ActiveWindowScreenshot;CurrentScreenScreenshot;WorkspaceScreenshot;RegionClipboardScreenshot;RegionAutosaveScreenshot;Settings;
+Actions=RegionScreenshot;ActiveWindowScreenshot;CurrentScreenScreenshot;WorkspaceScreenshot;RegionClipboardScreenshot;RegionAutosaveScreenshot;ConfiguredRegionScreenshot;Settings;
 X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2
 X-KDE-GlobalAccel-CommandShortcut=true
 
@@ -35,9 +35,14 @@ Name=Capture Region to Clipboard
 Exec=/usr/local/bin/kwinshot region --clipboard
 
 [Desktop Action RegionAutosaveScreenshot]
-Name=Capture with Saved Settings
-Exec=/usr/local/bin/kwinshot --capture
+Name=Capture Monitor Under Cursor
+Exec=/usr/local/bin/kwinshot fullscreen --capture
 X-KDE-Shortcuts=Print
+
+[Desktop Action ConfiguredRegionScreenshot]
+Name=Capture Region with Saved Settings
+Exec=/usr/local/bin/kwinshot region --capture
+X-KDE-Shortcuts=Ctrl+Print
 
 [Desktop Action Settings]
 Name=Settings

@@ -136,7 +136,8 @@ Selector options:
 The desktop file exposes separate KDE actions:
 
 - `Capture Rectangular Region` runs `kwinshot region`.
-- `Capture Region to File and Clipboard` runs `kwinshot region --autosave --clipboard`.
+- `Capture Monitor Under Cursor` runs `kwinshot fullscreen --capture` (Print).
+- `Capture Region with Saved Settings` runs `kwinshot region --capture` (Ctrl+Print).
 - `Capture Active Window` runs `kwinshot active-window`.
 - `Capture Current Screen` runs `kwinshot fullscreen`.
 - `Capture Workspace` runs `kwinshot workspace`.
@@ -181,7 +182,7 @@ MIT
 
 Install [kdotool](https://github.com/jinliu/kdotool) (Plasma 6) in your PATH before using app-based names. The focused window PID is queried before the overlay appears; executable names retain case and Wine .exe arguments are detected on a best-effort basis. If the PID cannot be resolved, the name is `unknown`.
 
-The **Capture Region to File and Clipboard** action defaults to Print Screen. Reassign Spectacle's Print shortcut in KDE Settings if it conflicts. Region cancellation creates no screenshot or monthly folder. Default output is `/mnt/share/Screenshots/YYYY-MM/app_random.png`. Ensure the share is mounted and writable before capturing.
+The configured region action defaults to Ctrl+Print Screen. Reassign Spectacle's Print shortcut in KDE Settings if it conflicts. Region cancellation creates no screenshot or monthly folder. Default output is `/mnt/share/Screenshots/YYYY-MM/app_random.png`. Ensure the share is mounted and writable before capturing.
 
 Optional configuration in `~/.config/kwinshot/config.json`:
 
@@ -194,4 +195,6 @@ Set folder_template to an empty string to disable monthly folders. The original 
 
 ## Graphical settings
 
-Launch KWinShot from the application menu or run `kwinshot --settings`. Change the directory, filename template, random length, monthly folders, capture target, clipboard, freeze, cursor, delay and border color. The live preview is illustrative and does not create files. Save applies the settings to subsequent captures; Cancel discards changes. Restore Defaults resets the form (Save to persist). The Print Screen action is now **Capture with Saved Settings** (`kwinshot --capture`); rebind it in KDE if needed. Explicit output options remain available.
+Launch KWinShot from the application menu or run `kwinshot --settings`. Change the directory, filename template, random length, monthly folders, clipboard, freeze, cursor, delay and border color. The live preview is illustrative and does not create files. Save applies the settings to subsequent captures; Cancel discards changes. Restore Defaults resets the form (Save to persist). Print Screen uses **Capture Monitor Under Cursor** (`kwinshot fullscreen --capture`); Ctrl+Print Screen uses **Capture Region with Saved Settings** (`kwinshot region --capture`). Rebind both in KDE if needed. Explicit output options remain available.
+
+Both configured shortcuts use the same saved output preferences. The fullscreen shortcut asks KWin for the current cursor position via `kdotool getmouselocation` and captures only that named output. If detection fails it exits rather than silently capturing the wrong monitor. The app filename still comes from the focused window. Old `capture_target` settings no longer override the shortcut modes. Test with `kwinshot fullscreen --capture --print-path` and `kwinshot region --capture --print-path`.

@@ -86,6 +86,7 @@ struct Config {
     QString appName = QStringLiteral("unknown");
     int randomLength = 10;
     QString screenName;
+    bool cursorMonitor = false;
     bool copyToClipboard = false;
     bool printPath = false;
     bool includeCursor = false;
@@ -582,6 +583,37 @@ static QString focusedAppName()
     }
     const QString executable = QFileInfo(proc + QStringLiteral("exe")).symLinkTarget();
     return cleanAppName(QFileInfo(executable).fileName());
+}
+
+// Wayland clients cannot reliably query the global cursor position before
+// receiving pointer events. Ask KWin via the existing kdotool dependency.
+static QString monitorUnderCursor()
+{
+    QProcess process;
+    process.start(QStringLiteral("kdotool"), {QStringLiteral("getmouselocation")});
+    if (!process.waitForStarted(500) || !process.waitForFinished(2000)) {
+        if (process.state() != QProcess::NotRunning) {
+            process.kill();
+            process.waitForFinished();
+        }
+        return {};
+    }
+    if (process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0)
+        return {};
+    const QString output = QString::fromUtf8(process.readAllStandardOutput());
+    const QRegularExpression xPattern(QStringLiteral("\\bx[:=](-?\\d+)"), QRegularExpression::CaseInsensitiveOption);
+    const QRegularExpression yPattern(QStringLiteral("\\by[:=](-?\\d+)"), QRegularExpression::CaseInsensitiveOption);
+    const auto xMatch = xPattern.match(output);
+    const auto yMatch = yPattern.match(output);
+    if (!xMatch.hasMatch() || !yMatch.hasMatch())
+        return {};
+    bool xOk = false, yOk = false;
+    const int x = xMatch.captured(1).toInt(&xOk);
+    const int y = yMatch.captured(1).toInt(&yOk);
+    if (!xOk || !yOk)
+        return {};
+    const QScreen *screen = QGuiApplication::screenAt(QPoint(x, y));
+    return screen ? screen->name() : QString();
 }
 
 static QString randomToken(int length)
@@ -1140,8 +1172,7 @@ static QJsonObject defaultSettings()
         {QStringLiteral("freeze_screen"), true},
         {QStringLiteral("include_cursor"), false},
         {QStringLiteral("delay_ms"), 40},
-        {QStringLiteral("border_color"), QString()},
-        {QStringLiteral("capture_target"), QStringLiteral("region")}
+        {QStringLiteral("border_color"), QString()}
     };
 }
 
@@ -1182,7 +1213,8 @@ static int showSettings(QApplication &app)
     target->addItem(QStringLiteral("Active window"), QStringLiteral("active-window"));
     target->addItem(QStringLiteral("Current screen"), QStringLiteral("fullscreen"));
     target->addItem(QStringLiteral("All screens"), QStringLiteral("workspace"));
-    form->addRow(QStringLiteral("Print Screen capture:"), target);
+    form->addRow(QStringLiteral("Preview capture mode:"), target);
+    target->setCurrentIndex(2);
     auto *clipboard = new QCheckBox(QStringLiteral("Copy saved screenshots to clipboard"), &dialog);
     form->addRow(clipboard);
     auto *freeze = new QCheckBox(QStringLiteral("Freeze screen during region selection"), &dialog);
@@ -1202,7 +1234,7 @@ static int showSettings(QApplication &app)
     colorLayout->addWidget(color, 1);
     colorLayout->addWidget(pickColor);
     form->addRow(QStringLiteral("Selection border:"), colorRow);
-    auto *shortcut = new QLabel(QStringLiteral("Change the Print Screen shortcut in KDE System Settings > Keyboard > Shortcuts > KWinShot."), &dialog);
+    auto *shortcut = new QLabel(QStringLiteral("Print Screen: monitor under the cursor\nCtrl+Print Screen: rectangular region\nChange shortcuts in KDE System Settings > Keyboard > Shortcuts > KWinShot."), &dialog);
     shortcut->setWordWrap(true);
     layout->addWidget(shortcut);
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel | QDialogButtonBox::RestoreDefaults, &dialog);
@@ -1237,7 +1269,7 @@ static int showSettings(QApplication &app)
         cursor->setChecked(value(QStringLiteral("include_cursor")).toBool(false));
         delay->setValue(value(QStringLiteral("delay_ms")).toInt(40));
         color->setText(value(QStringLiteral("border_color")).toString());
-        target->setCurrentIndex(qMax(0, target->findData(value(QStringLiteral("capture_target")).toString())));
+        target->setCurrentIndex(2);
         refresh();
     };
     QObject::connect(directory, &QLineEdit::textChanged, &dialog, refresh);
@@ -1273,7 +1305,7 @@ static int showSettings(QApplication &app)
         obj.insert(QStringLiteral("include_cursor"), cursor->isChecked());
         obj.insert(QStringLiteral("delay_ms"), delay->value());
         obj.insert(QStringLiteral("border_color"), color->text().trimmed());
-        obj.insert(QStringLiteral("capture_target"), target->currentData().toString());
+        obj.remove(QStringLiteral("capture_target"));
         QSaveFile file(settingsPath());
         const QByteArray data = QJsonDocument(obj).toJson(QJsonDocument::Indented);
         if (!QDir().mkpath(QFileInfo(settingsPath()).absolutePath()) || !file.open(QIODevice::WriteOnly) ||
@@ -1429,7 +1461,7 @@ static Config parseConfig(QApplication &app)
     }
 
     const QStringList positional = parser.positionalArguments();
-    const QString target = positional.isEmpty() ? (parser.isSet(configuredOption) ? obj.value(QStringLiteral("capture_target")).toString(QStringLiteral("region")) : QStringLiteral("region")) : positional.first();
+    const QString target = positional.isEmpty() ? (parser.isSet(configuredOption) ? QStringLiteral("fullscreen") : QStringLiteral("region")) : positional.first();
     if (positional.size() > 1) {
         parser.showMessageAndExit(QCommandLineParser::MessageType::Error,
                                   QStringLiteral("Too many positional arguments."),
@@ -1449,6 +1481,8 @@ static Config parseConfig(QApplication &app)
                                   QStringLiteral("Unknown target: %1").arg(target),
                                   1);
     }
+
+    config.cursorMonitor = parser.isSet(configuredOption) && config.target == Target::Fullscreen && config.screenName.isEmpty() && !config.interactive;
 
     if (config.interactive && config.target != Target::ActiveWindow && config.target != Target::Fullscreen) {
         parser.showMessageAndExit(QCommandLineParser::MessageType::Error,
@@ -1508,13 +1542,13 @@ static Config parseConfig(QApplication &app)
                                   1);
     }
 
-    if ((parser.isSet(autosaveDirOption) || parser.isSet(autosaveTemplateOption)) && !parser.isSet(autosaveOption)) {
+    if ((parser.isSet(autosaveDirOption) || parser.isSet(autosaveTemplateOption)) && !parser.isSet(autosaveOption) && !parser.isSet(configuredOption)) {
         parser.showMessageAndExit(QCommandLineParser::MessageType::Error,
                                   QStringLiteral("--autosave-dir and --autosave-template require --autosave."),
                                   1);
     }
 
-    if (config.printPath && !parser.isSet(fileOption) && !parser.isSet(autosaveOption)) {
+    if (config.printPath && !parser.isSet(fileOption) && !parser.isSet(autosaveOption) && !parser.isSet(configuredOption)) {
         parser.showMessageAndExit(QCommandLineParser::MessageType::Error,
                                   QStringLiteral("--print-path requires --file or --autosave."),
                                   1);
@@ -1571,6 +1605,14 @@ int main(int argc, char **argv)
     if (!instanceLock.tryLock(0)) {
         std::fprintf(stderr, "kwinshot: another instance is already running\n");
         return 1;
+    }
+
+    if (config.cursorMonitor) {
+        config.screenName = monitorUnderCursor();
+        if (config.screenName.isEmpty()) {
+            std::fprintf(stderr, "kwinshot: could not determine the monitor under the cursor; check kdotool getmouselocation\n");
+            return 1;
+        }
     }
 
     if (config.output == Output::Autosave && config.autosaveTemplate.contains(QStringLiteral("{app}")))
