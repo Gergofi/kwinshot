@@ -45,6 +45,7 @@
 #include <QSystemTrayIcon>
 #include <QMenu>
 #include <QStyle>
+#include <QSizePolicy>
 #include <QTimer>
 #include <QDesktopServices>
 #include <QUrl>
@@ -1308,9 +1309,11 @@ static int showSettings(QApplication &app)
 {
     QDialog dialog;
     dialog.setWindowTitle(QStringLiteral("KWinShot Settings"));
-    dialog.resize(640, 520);
+    dialog.resize(760, 580);
     auto *layout = new QVBoxLayout(&dialog);
     auto *form = new QFormLayout;
+    form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+    form->setFormAlignment(Qt::AlignTop);
     layout->addLayout(form);
 
     auto *directory = new QLineEdit(&dialog);
@@ -1325,16 +1328,18 @@ static int showSettings(QApplication &app)
     form->addRow(QStringLiteral("Folders:"), monthly);
     auto *filename = new QLineEdit(&dialog);
     form->addRow(QStringLiteral("Filename template:"), filename);
-    auto *tokens = new QLabel(QStringLiteral("{app}, {random}, {datetime}, {date}, {time}, {target}"), &dialog);
-    tokens->setWordWrap(true);
+    auto *tokens = new QLabel(QStringLiteral("{app}  {random}  {datetime}\n{date}  {time}  {target}"), &dialog);
+    tokens->setTextFormat(Qt::PlainText);
+    tokens->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    tokens->setWordWrap(false);
+    tokens->setMinimumSize(tokens->sizeHint());
     form->addRow(QStringLiteral("Available tokens:"), tokens);
     auto *length = new QSpinBox(&dialog);
     length->setRange(1, 64);
     form->addRow(QStringLiteral("Random characters:"), length);
-    auto *preview = new QLabel(&dialog);
-    preview->setWordWrap(true);
-    preview->setTextFormat(Qt::PlainText);
-    preview->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    auto *preview = new QLineEdit(&dialog);
+    preview->setReadOnly(true);
+    preview->setMinimumWidth(280);
     form->addRow(QStringLiteral("Example path:"), preview);
     auto *target = new QComboBox(&dialog);
     target->addItem(QStringLiteral("Rectangular region"), QStringLiteral("region"));
@@ -1379,8 +1384,10 @@ static int showSettings(QApplication &app)
         if (!launchTray())
             QMessageBox::warning(&dialog, QStringLiteral("KWinShot"), QStringLiteral("Could not launch the tray process."));
     });
-    auto *shortcut = new QLabel(QStringLiteral("Print Screen: monitor under the cursor\nCtrl+Print Screen: rectangular region\nChange shortcuts in KDE System Settings > Keyboard > Shortcuts > KWinShot."), &dialog);
+    layout->addStretch(1);
+    auto *shortcut = new QLabel(QStringLiteral("Keyboard shortcuts are configurable in KDE System Settings > Keyboard > Shortcuts > KWinShot."), &dialog);
     shortcut->setWordWrap(true);
+    shortcut->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Minimum);
     layout->addWidget(shortcut);
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel | QDialogButtonBox::RestoreDefaults, &dialog);
     layout->addWidget(buttons);
@@ -1400,7 +1407,10 @@ static int showSettings(QApplication &app)
         QDir dir(expandHomePath(directory->text()));
         if (monthly->isChecked())
             dir = QDir(dir.filePath(now.toString(QStringLiteral("yyyy-MM"))));
-        preview->setText(dir.filePath(name));
+        const QString path = dir.filePath(name);
+        preview->setText(path);
+        preview->setCursorPosition(0);
+        preview->setToolTip(path);
     };
     auto populate = [&](const QJsonObject &obj) {
         const QJsonObject defaults = defaultSettings();
