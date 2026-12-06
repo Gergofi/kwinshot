@@ -190,3 +190,8 @@ Optional configuration in `~/.config/kwinshot/config.json`:
 ```
 
 Set folder_template to an empty string to disable monthly folders. The original CLI capture modes remain available. Use `kwinshot region --autosave --clipboard --print-path` to test saving, or omit --clipboard to save without copying.
+
+
+## Graphical settings
+
+Launch KWinShot from the application menu or run `kwinshot --settings`. Change the directory, filename template, random length, monthly folders, capture target, clipboard, freeze, cursor, delay and border color. The live preview is illustrative and does not create files. Save applies the settings to subsequent captures; Cancel discards changes. Restore Defaults resets the form (Save to persist). The Print Screen action is now **Capture with Saved Settings** (`kwinshot --capture`); rebind it in KDE if needed. Explicit output options remain available.

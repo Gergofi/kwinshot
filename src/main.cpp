@@ -27,6 +27,19 @@
 #include <QRegularExpression>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QFormLayout>
+#include <QVBoxLayout>
+#include <QHBoxLayout>
+#include <QLineEdit>
+#include <QCheckBox>
+#include <QSpinBox>
+#include <QPushButton>
+#include <QLabel>
+#include <QMessageBox>
+#include <QColorDialog>
+#include <QComboBox>
 #include <QSaveFile>
 #include <QScreen>
 #include <QStandardPaths>
@@ -1102,12 +1115,187 @@ static QColor defaultBorderColor(const QApplication &app)
     return app.palette().color(QPalette::Highlight);
 }
 
+static QString settingsPath()
+{
+    return QStandardPaths::writableLocation(QStandardPaths::ConfigLocation)
+        + QStringLiteral("/kwinshot/config.json");
+}
+
+static QJsonObject readSettings()
+{
+    QFile file(settingsPath());
+    if (!file.open(QIODevice::ReadOnly))
+        return {};
+    return QJsonDocument::fromJson(file.readAll()).object();
+}
+
+static QJsonObject defaultSettings()
+{
+    return {
+        {QStringLiteral("save_directory"), QStringLiteral("/mnt/share/Screenshots")},
+        {QStringLiteral("folder_template"), QStringLiteral("YYYY-MM")},
+        {QStringLiteral("filename_template"), QStringLiteral("{app}_{random}")},
+        {QStringLiteral("random_length"), 10},
+        {QStringLiteral("copy_to_clipboard"), true},
+        {QStringLiteral("freeze_screen"), true},
+        {QStringLiteral("include_cursor"), false},
+        {QStringLiteral("delay_ms"), 40},
+        {QStringLiteral("border_color"), QString()},
+        {QStringLiteral("capture_target"), QStringLiteral("region")}
+    };
+}
+
+static int showSettings(QApplication &app)
+{
+    QDialog dialog;
+    dialog.setWindowTitle(QStringLiteral("KWinShot Settings"));
+    dialog.resize(640, 440);
+    auto *layout = new QVBoxLayout(&dialog);
+    auto *form = new QFormLayout;
+    layout->addLayout(form);
+
+    auto *directory = new QLineEdit(&dialog);
+    auto *browse = new QPushButton(QStringLiteral("Browse..."), &dialog);
+    auto *directoryRow = new QWidget(&dialog);
+    auto *directoryLayout = new QHBoxLayout(directoryRow);
+    directoryLayout->setContentsMargins(0, 0, 0, 0);
+    directoryLayout->addWidget(directory, 1);
+    directoryLayout->addWidget(browse);
+    form->addRow(QStringLiteral("Save directory:"), directoryRow);
+    auto *monthly = new QCheckBox(QStringLiteral("Create YYYY-MM subfolders"), &dialog);
+    form->addRow(QStringLiteral("Folders:"), monthly);
+    auto *filename = new QLineEdit(&dialog);
+    form->addRow(QStringLiteral("Filename template:"), filename);
+    auto *tokens = new QLabel(QStringLiteral("{app}, {random}, {datetime}, {date}, {time}, {target}"), &dialog);
+    tokens->setWordWrap(true);
+    form->addRow(QStringLiteral("Available tokens:"), tokens);
+    auto *length = new QSpinBox(&dialog);
+    length->setRange(1, 64);
+    form->addRow(QStringLiteral("Random characters:"), length);
+    auto *preview = new QLabel(&dialog);
+    preview->setWordWrap(true);
+    preview->setTextFormat(Qt::PlainText);
+    preview->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    form->addRow(QStringLiteral("Example path:"), preview);
+    auto *target = new QComboBox(&dialog);
+    target->addItem(QStringLiteral("Rectangular region"), QStringLiteral("region"));
+    target->addItem(QStringLiteral("Active window"), QStringLiteral("active-window"));
+    target->addItem(QStringLiteral("Current screen"), QStringLiteral("fullscreen"));
+    target->addItem(QStringLiteral("All screens"), QStringLiteral("workspace"));
+    form->addRow(QStringLiteral("Print Screen capture:"), target);
+    auto *clipboard = new QCheckBox(QStringLiteral("Copy saved screenshots to clipboard"), &dialog);
+    form->addRow(clipboard);
+    auto *freeze = new QCheckBox(QStringLiteral("Freeze screen during region selection"), &dialog);
+    form->addRow(freeze);
+    auto *cursor = new QCheckBox(QStringLiteral("Include mouse cursor"), &dialog);
+    form->addRow(cursor);
+    auto *delay = new QSpinBox(&dialog);
+    delay->setRange(0, 10000);
+    delay->setSuffix(QStringLiteral(" ms"));
+    form->addRow(QStringLiteral("Live capture delay:"), delay);
+    auto *color = new QLineEdit(&dialog);
+    color->setPlaceholderText(QStringLiteral("Use system accent color"));
+    auto *pickColor = new QPushButton(QStringLiteral("Choose..."), &dialog);
+    auto *colorRow = new QWidget(&dialog);
+    auto *colorLayout = new QHBoxLayout(colorRow);
+    colorLayout->setContentsMargins(0, 0, 0, 0);
+    colorLayout->addWidget(color, 1);
+    colorLayout->addWidget(pickColor);
+    form->addRow(QStringLiteral("Selection border:"), colorRow);
+    auto *shortcut = new QLabel(QStringLiteral("Change the Print Screen shortcut in KDE System Settings > Keyboard > Shortcuts > KWinShot."), &dialog);
+    shortcut->setWordWrap(true);
+    layout->addWidget(shortcut);
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel | QDialogButtonBox::RestoreDefaults, &dialog);
+    layout->addWidget(buttons);
+
+    const QString sample = randomToken(64);
+    auto refresh = [&]() {
+        const QDateTime now = QDateTime::currentDateTime();
+        QString name = filename->text();
+        name.replace(QStringLiteral("{app}"), QStringLiteral("GTA5_Enhanced"));
+        name.replace(QStringLiteral("{random}"), sample.left(length->value()));
+        name.replace(QStringLiteral("{datetime}"), now.toString(QStringLiteral("yyyyMMdd_HHmmss")));
+        name.replace(QStringLiteral("{date}"), now.toString(QStringLiteral("yyyyMMdd")));
+        name.replace(QStringLiteral("{time}"), now.toString(QStringLiteral("HHmmss")));
+        name.replace(QStringLiteral("{target}"), target->currentData().toString());
+        if (!name.endsWith(QStringLiteral(".png"), Qt::CaseInsensitive))
+            name += QStringLiteral(".png");
+        QDir dir(expandHomePath(directory->text()));
+        if (monthly->isChecked())
+            dir = QDir(dir.filePath(now.toString(QStringLiteral("yyyy-MM"))));
+        preview->setText(dir.filePath(name));
+    };
+    auto populate = [&](const QJsonObject &obj) {
+        const QJsonObject defaults = defaultSettings();
+        auto value = [&](const QString &key) { return obj.contains(key) ? obj.value(key) : defaults.value(key); };
+        directory->setText(value(QStringLiteral("save_directory")).toString());
+        monthly->setChecked(!value(QStringLiteral("folder_template")).toString().isEmpty());
+        filename->setText(value(QStringLiteral("filename_template")).toString());
+        length->setValue(value(QStringLiteral("random_length")).toInt(10));
+        clipboard->setChecked(value(QStringLiteral("copy_to_clipboard")).toBool(true));
+        freeze->setChecked(value(QStringLiteral("freeze_screen")).toBool(true));
+        cursor->setChecked(value(QStringLiteral("include_cursor")).toBool(false));
+        delay->setValue(value(QStringLiteral("delay_ms")).toInt(40));
+        color->setText(value(QStringLiteral("border_color")).toString());
+        target->setCurrentIndex(qMax(0, target->findData(value(QStringLiteral("capture_target")).toString())));
+        refresh();
+    };
+    QObject::connect(directory, &QLineEdit::textChanged, &dialog, refresh);
+    QObject::connect(filename, &QLineEdit::textChanged, &dialog, refresh);
+    QObject::connect(monthly, &QCheckBox::toggled, &dialog, refresh);
+    QObject::connect(length, &QSpinBox::valueChanged, &dialog, refresh);
+    QObject::connect(target, &QComboBox::currentIndexChanged, &dialog, refresh);
+    QObject::connect(browse, &QPushButton::clicked, &dialog, [&]() {
+        const QString path = QFileDialog::getExistingDirectory(&dialog, QStringLiteral("Choose screenshot directory"), expandHomePath(directory->text()));
+        if (!path.isEmpty()) directory->setText(path);
+    });
+    QObject::connect(pickColor, &QPushButton::clicked, &dialog, [&]() {
+        const QColor chosen = QColorDialog::getColor(color->text().isEmpty() ? defaultBorderColor(app) : QColor(color->text()), &dialog);
+        if (chosen.isValid()) color->setText(chosen.name());
+    });
+    QObject::connect(buttons->button(QDialogButtonBox::RestoreDefaults), &QPushButton::clicked, &dialog, [&]() { populate(defaultSettings()); });
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, [&]() {
+        const QString path = expandHomePath(directory->text().trimmed());
+        const QString name = filename->text().trimmed();
+        if (path.isEmpty() || !QDir::isAbsolutePath(path) || name.isEmpty() || name.contains(QChar('/')) || name.contains(QChar('\\')) ||
+            (!color->text().trimmed().isEmpty() && !QColor(color->text().trimmed()).isValid())) {
+            QMessageBox::warning(&dialog, QStringLiteral("Invalid settings"), QStringLiteral("Choose an absolute directory, a filename without slashes and a valid color (or leave it blank)."));
+            return;
+        }
+        QJsonObject obj = readSettings();
+        obj.insert(QStringLiteral("save_directory"), path);
+        obj.insert(QStringLiteral("folder_template"), monthly->isChecked() ? QStringLiteral("YYYY-MM") : QString());
+        obj.insert(QStringLiteral("filename_template"), name);
+        obj.insert(QStringLiteral("random_length"), length->value());
+        obj.insert(QStringLiteral("copy_to_clipboard"), clipboard->isChecked());
+        obj.insert(QStringLiteral("freeze_screen"), freeze->isChecked());
+        obj.insert(QStringLiteral("include_cursor"), cursor->isChecked());
+        obj.insert(QStringLiteral("delay_ms"), delay->value());
+        obj.insert(QStringLiteral("border_color"), color->text().trimmed());
+        obj.insert(QStringLiteral("capture_target"), target->currentData().toString());
+        QSaveFile file(settingsPath());
+        const QByteArray data = QJsonDocument(obj).toJson(QJsonDocument::Indented);
+        if (!QDir().mkpath(QFileInfo(settingsPath()).absolutePath()) || !file.open(QIODevice::WriteOnly) ||
+            file.write(data) != data.size() || !file.commit()) {
+            QMessageBox::critical(&dialog, QStringLiteral("Cannot save settings"), QStringLiteral("Could not write ") + settingsPath());
+            return;
+        }
+        dialog.accept();
+    });
+    populate(readSettings());
+    dialog.exec();
+    return 0;
+}
+
 static Config parseConfig(QApplication &app)
 {
     QCommandLineParser parser;
     parser.setApplicationDescription(QStringLiteral("Fast KWin-native screenshots."));
     parser.addHelpOption();
     parser.addVersionOption();
+    QCommandLineOption configuredOption(QStringLiteral("capture"), QStringLiteral("Capture using the saved GUI settings."));
+    parser.addOption(configuredOption);
 
     QCommandLineOption fileOption(QStringList{QStringLiteral("f"), QStringLiteral("file")},
                                   QStringLiteral("Write PNG to file."),
@@ -1169,10 +1357,8 @@ static Config parseConfig(QApplication &app)
 
     Config config;
     config.autosaveDir = QStringLiteral("/mnt/share/Screenshots");
-    QFile settings(QStandardPaths::writableLocation(QStandardPaths::ConfigLocation)
-                   + QStringLiteral("/kwinshot/config.json"));
-    if (settings.open(QIODevice::ReadOnly)) {
-        const QJsonObject obj = QJsonDocument::fromJson(settings.readAll()).object();
+    const QJsonObject obj = readSettings();
+    {
         config.autosaveDir = obj.value(QStringLiteral("save_directory")).toString(config.autosaveDir);
         const QString filename = obj.value(QStringLiteral("filename_template")).toString(config.autosaveTemplate);
         if (!filename.isEmpty() && !filename.contains(QChar('/')) && !filename.contains(QChar('\\')))
@@ -1185,8 +1371,11 @@ static Config parseConfig(QApplication &app)
         config.randomLength = qBound(1, obj.value(QStringLiteral("random_length")).toInt(10), 64);
     }
     config.borderColor = defaultBorderColor(app);
-    config.freeze = !parser.isSet(noFreezeOption);
-    config.includeCursor = parser.isSet(includeCursorOption);
+    config.freeze = obj.value(QStringLiteral("freeze_screen")).toBool(true) && !parser.isSet(noFreezeOption);
+    config.includeCursor = obj.value(QStringLiteral("include_cursor")).toBool(false) || parser.isSet(includeCursorOption);
+    config.delayMs = qBound(0, obj.value(QStringLiteral("delay_ms")).toInt(40), 10000);
+    const QColor savedColor(obj.value(QStringLiteral("border_color")).toString());
+    if (savedColor.isValid()) config.borderColor = savedColor;
     config.includeDecoration = parser.isSet(includeDecorationOption);
     config.nativeResolution = parser.isSet(nativeResolutionOption);
     config.screenName = parser.value(screenOption);
@@ -1240,7 +1429,7 @@ static Config parseConfig(QApplication &app)
     }
 
     const QStringList positional = parser.positionalArguments();
-    const QString target = positional.isEmpty() ? QStringLiteral("region") : positional.first();
+    const QString target = positional.isEmpty() ? (parser.isSet(configuredOption) ? obj.value(QStringLiteral("capture_target")).toString(QStringLiteral("region")) : QStringLiteral("region")) : positional.first();
     if (positional.size() > 1) {
         parser.showMessageAndExit(QCommandLineParser::MessageType::Error,
                                   QStringLiteral("Too many positional arguments."),
@@ -1351,9 +1540,11 @@ static Config parseConfig(QApplication &app)
     } else if (parser.isSet(stdoutOption)) {
         config.output = Output::Stdout;
         config.chooseOutput = false;
-    } else if (parser.isSet(autosaveOption)) {
+    } else if (parser.isSet(autosaveOption) || parser.isSet(configuredOption)) {
         config.output = Output::Autosave;
         config.chooseOutput = false;
+        if (parser.isSet(configuredOption))
+            config.copyToClipboard = parser.isSet(clipboardOption) || obj.value(QStringLiteral("copy_to_clipboard")).toBool(true);
     } else if (parser.isSet(clipboardOption)) {
         config.output = Output::Clipboard;
         config.chooseOutput = false;
@@ -1370,6 +1561,9 @@ int main(int argc, char **argv)
     QCoreApplication::setApplicationName(QStringLiteral("kwinshot"));
     QCoreApplication::setApplicationVersion(QStringLiteral("0.1.0"));
     QGuiApplication::setDesktopFileName(QStringLiteral("net.local.kwinshot"));
+
+    if (app.arguments().size() == 2 && app.arguments().at(1) == QStringLiteral("--settings"))
+        return showSettings(app);
 
     Config config = parseConfig(app);
 
