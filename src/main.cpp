@@ -53,6 +53,9 @@
 #include <QTabWidget>
 #include <QSlider>
 #include <QListWidget>
+#include <QClipboard>
+#include <QFileIconProvider>
+#include <QGroupBox>
 #include <QDirIterator>
 #include <QImageReader>
 #include <QImageWriter>
@@ -1523,12 +1526,28 @@ static int showSettings(QApplication &app)
 {
     QDialog dialog;
     dialog.setWindowTitle(QStringLiteral("KWinShot Settings"));
-    dialog.resize(760, 580);
+    dialog.resize(820, 560);
     auto *layout = new QVBoxLayout(&dialog);
-    auto *form = new QFormLayout;
-    form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
-    form->setFormAlignment(Qt::AlignTop);
-    layout->addLayout(form);
+    auto *tabs = new QTabWidget(&dialog);
+    layout->addWidget(tabs, 1);
+    auto makeTab = [&](const QString &name) {
+        auto *page = new QWidget;
+        auto *form = new QFormLayout(page);
+        form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+        form->setFormAlignment(Qt::AlignTop);
+        auto *scroll = new QScrollArea(tabs);
+        scroll->setWidgetResizable(true);
+        scroll->setFrameShape(QFrame::NoFrame);
+        scroll->setWidget(page);
+        tabs->addTab(scroll, name);
+        return form;
+    };
+    auto *generalForm = makeTab(QStringLiteral("General"));
+    auto *savingForm = makeTab(QStringLiteral("Saving"));
+    auto *captureForm = makeTab(QStringLiteral("Capture"));
+    auto *feedbackForm = makeTab(QStringLiteral("Feedback"));
+    auto *advancedForm = makeTab(QStringLiteral("Advanced"));
+    auto *form = savingForm;
 
     auto *directory = new QLineEdit(&dialog);
     auto *browse = new QPushButton(QStringLiteral("Browse..."), &dialog);
@@ -1537,7 +1556,29 @@ static int showSettings(QApplication &app)
     directoryLayout->setContentsMargins(0, 0, 0, 0);
     directoryLayout->addWidget(directory, 1);
     directoryLayout->addWidget(browse);
-    form->addRow(QStringLiteral("Save directory:"), directoryRow);
+    form->addRow(QStringLiteral("Primary save directory:"), directoryRow);
+    auto *secondary = new QLineEdit(&dialog);
+    secondary->setPlaceholderText(QStringLiteral("Optional second copy destination"));
+    auto *secondaryBrowse = new QPushButton(QStringLiteral("Browse..."), &dialog);
+    auto *secondaryRow = new QWidget(&dialog);
+    auto *secondaryLayout = new QHBoxLayout(secondaryRow);
+    secondaryLayout->setContentsMargins(0, 0, 0, 0);
+    secondaryLayout->addWidget(secondary, 1);
+    secondaryLayout->addWidget(secondaryBrowse);
+    form->addRow(QStringLiteral("Second directory:"), secondaryRow);
+    auto *mount = new QLineEdit(&dialog);
+    mount->setPlaceholderText(QStringLiteral("e.g. /mnt/share (optional)"));
+    form->addRow(QStringLiteral("Required mount point:"), mount);
+    auto *mountHint = new QLabel(QStringLiteral("For a network share, set its exact mount point so copies are not written to the empty local mount directory when disconnected."), &dialog);
+    mountHint->setWordWrap(true);
+    mountHint->setMinimumHeight(44);
+    form->addRow(mountHint);
+    auto *retry = new QCheckBox(QStringLiteral("Queue failed or offline second copies"), &dialog);
+    form->addRow(retry);
+    QObject::connect(secondaryBrowse, &QPushButton::clicked, &dialog, [&]() {
+        const QString path = QFileDialog::getExistingDirectory(&dialog, QStringLiteral("Choose second screenshot directory"), expandHomePath(secondary->text()));
+        if (!path.isEmpty()) secondary->setText(path);
+    });
     auto *monthly = new QCheckBox(QStringLiteral("Create YYYY-MM subfolders"), &dialog);
     form->addRow(QStringLiteral("Folders:"), monthly);
     auto *filename = new QLineEdit(&dialog);
@@ -1551,6 +1592,15 @@ static int showSettings(QApplication &app)
     auto *length = new QSpinBox(&dialog);
     length->setRange(1, 64);
     form->addRow(QStringLiteral("Random characters:"), length);
+    auto *format = new QComboBox(&dialog);
+    format->addItem(QStringLiteral("PNG (lossless)"), QStringLiteral("png"));
+    if (QImageWriter::supportedImageFormats().contains("jpeg")) format->addItem(QStringLiteral("JPEG"), QStringLiteral("jpeg"));
+    if (QImageWriter::supportedImageFormats().contains("webp")) format->addItem(QStringLiteral("WebP"), QStringLiteral("webp"));
+    form->addRow(QStringLiteral("Image format:"), format);
+    auto *quality = new QSpinBox(&dialog);
+    quality->setRange(1, 100);
+    quality->setSuffix(QStringLiteral("%"));
+    form->addRow(QStringLiteral("JPEG / WebP quality:"), quality);
     auto *preview = new QLineEdit(&dialog);
     preview->setReadOnly(true);
     preview->setMinimumWidth(280);
@@ -1562,8 +1612,10 @@ static int showSettings(QApplication &app)
     target->addItem(QStringLiteral("All screens"), QStringLiteral("workspace"));
     form->addRow(QStringLiteral("Preview capture mode:"), target);
     target->setCurrentIndex(2);
+    form = captureForm;
     auto *clipboard = new QCheckBox(QStringLiteral("Copy saved screenshots to clipboard"), &dialog);
     form->addRow(clipboard);
+    form = feedbackForm;
     auto *sound = new QCheckBox(QStringLiteral("Play a sound after capture"), &dialog);
     auto *testSound = new QPushButton(QStringLiteral("Preview sound"), &dialog);
     auto *soundRow = new QWidget(&dialog);
@@ -1572,7 +1624,49 @@ static int showSettings(QApplication &app)
     soundLayout->addWidget(sound, 1);
     soundLayout->addWidget(testSound);
     form->addRow(soundRow);
-    QObject::connect(testSound, &QPushButton::clicked, &dialog, []() { playCaptureSound(); });
+    auto *volume = new QSlider(Qt::Horizontal, &dialog);
+    volume->setRange(0, 100);
+    auto *volumeLabel = new QLabel(&dialog);
+    auto *volumeRow = new QWidget(&dialog);
+    auto *volumeLayout = new QHBoxLayout(volumeRow);
+    volumeLayout->setContentsMargins(0, 0, 0, 0);
+    volumeLayout->addWidget(volume, 1);
+    volumeLayout->addWidget(volumeLabel);
+    form->addRow(QStringLiteral("Sound volume:"), volumeRow);
+    QObject::connect(volume, &QSlider::valueChanged, &dialog, [=](int value) {
+        volumeLabel->setText(QString::number(value) + QStringLiteral("%"));
+    });
+    auto *soundStyle = new QComboBox(&dialog);
+    soundStyle->addItem(QStringLiteral("Soft confirmation"), QStringLiteral("soft"));
+    soundStyle->addItem(QStringLiteral("Shutter-style tone"), QStringLiteral("shutter"));
+    soundStyle->addItem(QStringLiteral("Chime"), QStringLiteral("chime"));
+    soundStyle->addItem(QStringLiteral("Custom WAV"), QStringLiteral("custom"));
+    form->addRow(QStringLiteral("Sound:"), soundStyle);
+    auto *soundFile = new QLineEdit(&dialog);
+    auto *soundBrowse = new QPushButton(QStringLiteral("Browse..."), &dialog);
+    auto *customRow = new QWidget(&dialog);
+    auto *customLayout = new QHBoxLayout(customRow);
+    customLayout->setContentsMargins(0, 0, 0, 0);
+    customLayout->addWidget(soundFile, 1);
+    customLayout->addWidget(soundBrowse);
+    form->addRow(QStringLiteral("Custom audio file:"), customRow);
+    QObject::connect(soundStyle, &QComboBox::currentIndexChanged, &dialog, [&]() {
+        customRow->setEnabled(soundStyle->currentData().toString() == QStringLiteral("custom"));
+    });
+    QObject::connect(soundBrowse, &QPushButton::clicked, &dialog, [&]() {
+        const QString path = QFileDialog::getOpenFileName(&dialog, QStringLiteral("Choose capture sound"), soundFile->text(), QStringLiteral("WAV audio (*.wav)"));
+        if (!path.isEmpty()) soundFile->setText(path);
+    });
+    QObject::connect(testSound, &QPushButton::clicked, &dialog, [&]() {
+        playCaptureSound(volume->value(), soundStyle->currentData().toString(), soundFile->text());
+    });
+    auto *notifications = new QCheckBox(QStringLiteral("Show desktop notification after saving"), &dialog);
+    form->addRow(notifications);
+    auto *notificationHint = new QLabel(QStringLiteral("Notifications offer Open, Open folder and Delete actions (requires notify-send)."), &dialog);
+    notificationHint->setWordWrap(true);
+    notificationHint->setMinimumHeight(40);
+    form->addRow(notificationHint);
+    form = captureForm;
     auto *freeze = new QCheckBox(QStringLiteral("Freeze screen during region selection"), &dialog);
     form->addRow(freeze);
     auto *cursor = new QCheckBox(QStringLiteral("Include mouse cursor"), &dialog);
@@ -1590,6 +1684,7 @@ static int showSettings(QApplication &app)
     colorLayout->addWidget(color, 1);
     colorLayout->addWidget(pickColor);
     form->addRow(QStringLiteral("Selection border:"), colorRow);
+    form = generalForm;
     auto *autostart = new QCheckBox(QStringLiteral("Start KWinShot in the system tray at login"), &dialog);
     auto *startTray = new QPushButton(QStringLiteral("Show tray icon now"), &dialog);
     form->addRow(autostart);
@@ -1598,11 +1693,32 @@ static int showSettings(QApplication &app)
         if (!launchTray())
             QMessageBox::warning(&dialog, QStringLiteral("KWinShot"), QStringLiteral("Could not launch the tray process."));
     });
-    layout->addStretch(1);
     auto *shortcut = new QLabel(QStringLiteral("Keyboard shortcuts are configurable in KDE System Settings > Keyboard > Shortcuts > KWinShot."), &dialog);
     shortcut->setWordWrap(true);
     shortcut->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Minimum);
-    layout->addWidget(shortcut);
+    form->addRow(shortcut);
+    auto *historyButton = new QPushButton(QStringLiteral("Screenshot history"), &dialog);
+    form->addRow(historyButton);
+    QObject::connect(historyButton, &QPushButton::clicked, &dialog, []() {
+        QProcess::startDetached(QCoreApplication::applicationFilePath(), {QStringLiteral("--history")});
+    });
+    form = advancedForm;
+    auto *ocrLanguage = new QLineEdit(&dialog);
+    form->addRow(QStringLiteral("OCR language:"), ocrLanguage);
+    auto *ocrHint = new QLabel(QStringLiteral("Offline OCR uses Tesseract. Use eng for English, hun for Hungarian, or eng+hun for both. Assign Extract Text from Region in KDE Shortcuts."), &dialog);
+    ocrHint->setWordWrap(true);
+    ocrHint->setMinimumHeight(54);
+    form->addRow(ocrHint);
+    auto *queueStatus = new QLabel(&dialog);
+    form->addRow(QStringLiteral("Pending second copies:"), queueStatus);
+    auto *retryButton = new QPushButton(QStringLiteral("Retry pending copies now"), &dialog);
+    form->addRow(retryButton);
+    auto refreshQueue = [=]() { queueStatus->setText(QString::number(QDir(queueDir()).entryList({QStringLiteral("*.json")}, QDir::Files).size())); };
+    auto *queueTimer = new QTimer(&dialog);
+    QObject::connect(queueTimer, &QTimer::timeout, &dialog, refreshQueue);
+    queueTimer->start(2000);
+    refreshQueue();
+    QObject::connect(retryButton, &QPushButton::clicked, &dialog, []() { QProcess::startDetached(QCoreApplication::applicationFilePath(), {QStringLiteral("--sync-pending")}); });
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel | QDialogButtonBox::RestoreDefaults, &dialog);
     layout->addWidget(buttons);
 
@@ -1616,8 +1732,10 @@ static int showSettings(QApplication &app)
         name.replace(QStringLiteral("{date}"), now.toString(QStringLiteral("yyyyMMdd")));
         name.replace(QStringLiteral("{time}"), now.toString(QStringLiteral("HHmmss")));
         name.replace(QStringLiteral("{target}"), target->currentData().toString());
-        if (!name.endsWith(QStringLiteral(".png"), Qt::CaseInsensitive))
-            name += QStringLiteral(".png");
+        name.remove(QRegularExpression(QStringLiteral("\\.(png|jpe?g|webp)$"), QRegularExpression::CaseInsensitiveOption));
+        const QString selectedFormat = format->currentData().toString();
+        name += selectedFormat == QStringLiteral("jpeg") ? QStringLiteral(".jpg") : QStringLiteral(".") + selectedFormat;
+        quality->setEnabled(selectedFormat != QStringLiteral("png"));
         QDir dir(expandHomePath(directory->text()));
         if (monthly->isChecked())
             dir = QDir(dir.filePath(now.toString(QStringLiteral("yyyy-MM"))));
@@ -1630,6 +1748,18 @@ static int showSettings(QApplication &app)
         const QJsonObject defaults = defaultSettings();
         auto value = [&](const QString &key) { return obj.contains(key) ? obj.value(key) : defaults.value(key); };
         directory->setText(value(QStringLiteral("save_directory")).toString());
+        secondary->setText(value(QStringLiteral("secondary_directory")).toString());
+        mount->setText(value(QStringLiteral("secondary_mount")).toString());
+        retry->setChecked(value(QStringLiteral("retry_copies")).toBool(true));
+        format->setCurrentIndex(qMax(0, format->findData(value(QStringLiteral("image_format")).toString())));
+        quality->setValue(value(QStringLiteral("image_quality")).toInt(90));
+        notifications->setChecked(value(QStringLiteral("notifications")).toBool(true));
+        volume->setValue(value(QStringLiteral("sound_volume")).toInt(50));
+        volumeLabel->setText(QString::number(volume->value()) + QStringLiteral("%"));
+        soundStyle->setCurrentIndex(qMax(0, soundStyle->findData(value(QStringLiteral("sound_style")).toString())));
+        soundFile->setText(value(QStringLiteral("sound_file")).toString());
+        customRow->setEnabled(soundStyle->currentData().toString() == QStringLiteral("custom"));
+        ocrLanguage->setText(value(QStringLiteral("ocr_language")).toString());
         monthly->setChecked(!value(QStringLiteral("folder_template")).toString().isEmpty());
         filename->setText(value(QStringLiteral("filename_template")).toString());
         length->setValue(value(QStringLiteral("random_length")).toInt(10));
@@ -1647,6 +1777,7 @@ static int showSettings(QApplication &app)
     QObject::connect(monthly, &QCheckBox::toggled, &dialog, refresh);
     QObject::connect(length, &QSpinBox::valueChanged, &dialog, refresh);
     QObject::connect(target, &QComboBox::currentIndexChanged, &dialog, refresh);
+    QObject::connect(format, &QComboBox::currentIndexChanged, &dialog, refresh);
     QObject::connect(browse, &QPushButton::clicked, &dialog, [&]() {
         const QString path = QFileDialog::getExistingDirectory(&dialog, QStringLiteral("Choose screenshot directory"), expandHomePath(directory->text()));
         if (!path.isEmpty()) directory->setText(path);
@@ -1665,7 +1796,26 @@ static int showSettings(QApplication &app)
             QMessageBox::warning(&dialog, QStringLiteral("Invalid settings"), QStringLiteral("Choose an absolute directory, a filename without slashes and a valid color (or leave it blank)."));
             return;
         }
+        const QString secondPath = secondary->text().trimmed().isEmpty() ? QString() : QDir::cleanPath(expandHomePath(secondary->text().trimmed()));
+        const QString mountPath = mount->text().trimmed().isEmpty() ? QString() : QDir::cleanPath(expandHomePath(mount->text().trimmed()));
+        if ((!secondPath.isEmpty() && (!QDir::isAbsolutePath(secondPath) || QDir::cleanPath(path) == secondPath)) ||
+            (!mountPath.isEmpty() && (!QDir::isAbsolutePath(mountPath) || !(secondPath == mountPath || secondPath.startsWith(mountPath + QStringLiteral("/"))))) ||
+            !QRegularExpression(QStringLiteral("^[A-Za-z0-9_]+(\\+[A-Za-z0-9_]+)*$")).match(ocrLanguage->text()).hasMatch() ||
+            (soundStyle->currentData().toString() == QStringLiteral("custom") && !QFileInfo(soundFile->text()).isFile())) {
+            QMessageBox::warning(&dialog, QStringLiteral("Invalid settings"), QStringLiteral("Check the second directory, required mount point, OCR language and custom sound file."));
+            return;
+        }
         QJsonObject obj = readSettings();
+        obj.insert(QStringLiteral("secondary_directory"), secondPath);
+        obj.insert(QStringLiteral("secondary_mount"), mountPath);
+        obj.insert(QStringLiteral("retry_copies"), retry->isChecked());
+        obj.insert(QStringLiteral("image_format"), format->currentData().toString());
+        obj.insert(QStringLiteral("image_quality"), quality->value());
+        obj.insert(QStringLiteral("notifications"), notifications->isChecked());
+        obj.insert(QStringLiteral("sound_volume"), volume->value());
+        obj.insert(QStringLiteral("sound_style"), soundStyle->currentData().toString());
+        obj.insert(QStringLiteral("sound_file"), soundFile->text());
+        obj.insert(QStringLiteral("ocr_language"), ocrLanguage->text());
         obj.insert(QStringLiteral("save_directory"), path);
         obj.insert(QStringLiteral("folder_template"), monthly->isChecked() ? QStringLiteral("YYYY-MM") : QString());
         obj.insert(QStringLiteral("filename_template"), name);
@@ -1694,6 +1844,114 @@ static int showSettings(QApplication &app)
     });
     populate(readSettings());
     autostart->setChecked(autostartEnabled());
+    dialog.exec();
+    return 0;
+}
+
+static int showHistory()
+{
+    QDialog dialog;
+    dialog.setWindowTitle(QStringLiteral("KWinShot Screenshot History"));
+    dialog.resize(940, 620);
+    auto *layout = new QVBoxLayout(&dialog);
+    auto *filters = new QHBoxLayout;
+    layout->addLayout(filters);
+    auto *search = new QLineEdit(&dialog);
+    search->setPlaceholderText(QStringLiteral("Search filename, application or date..."));
+    filters->addWidget(search, 1);
+    auto *apps = new QComboBox(&dialog);
+    filters->addWidget(apps);
+    auto *reload = new QPushButton(QStringLiteral("Refresh"), &dialog);
+    filters->addWidget(reload);
+    auto *list = new QListWidget(&dialog);
+    list->setViewMode(QListView::IconMode);
+    list->setResizeMode(QListView::Adjust);
+    list->setMovement(QListView::Static);
+    list->setIconSize(QSize(150, 100));
+    list->setGridSize(QSize(190, 155));
+    list->setWordWrap(true);
+    layout->addWidget(list, 1);
+    auto *status = new QLabel(&dialog);
+    status->setTextFormat(Qt::PlainText);
+    layout->addWidget(status);
+    auto *actions = new QHBoxLayout;
+    layout->addLayout(actions);
+    auto *open = new QPushButton(QStringLiteral("Open"), &dialog);
+    auto *folder = new QPushButton(QStringLiteral("Open folder"), &dialog);
+    auto *copy = new QPushButton(QStringLiteral("Copy path"), &dialog);
+    auto *remove = new QPushButton(QStringLiteral("Delete"), &dialog);
+    auto *close = new QPushButton(QStringLiteral("Close"), &dialog);
+    for (auto *button : {open, folder, copy, remove}) actions->addWidget(button);
+    actions->addStretch();
+    actions->addWidget(close);
+    QList<QFileInfo> files;
+    auto appName = [](const QFileInfo &info) {
+        QString name = info.completeBaseName();
+        name.remove(QRegularExpression(QStringLiteral("_[A-Za-z0-9]+$")));
+        return name;
+    };
+    auto selected = [&]() {
+        return list->currentItem() ? list->currentItem()->data(Qt::UserRole).toString() : QString();
+    };
+    auto refresh = [&]() {
+        list->clear();
+        const QString query = search->text().trimmed();
+        const QString application = apps->currentData().toString();
+        int count = 0;
+        for (const QFileInfo &info : files) {
+            const QString date = info.lastModified().toString(QStringLiteral("yyyy-MM-dd HH:mm"));
+            if ((!application.isEmpty() && appName(info) != application) ||
+                (!query.isEmpty() && !info.fileName().contains(query, Qt::CaseInsensitive) && !date.contains(query)))
+                continue;
+            if (count++ >= 300) continue;
+            QImageReader reader(info.absoluteFilePath());
+            const QSize size = reader.size();
+            if (size.isValid()) reader.setScaledSize(size.scaled(QSize(150, 100), Qt::KeepAspectRatio));
+            const QImage thumbnail = reader.read();
+            auto *item = new QListWidgetItem(QIcon(QPixmap::fromImage(thumbnail)), info.fileName() + QStringLiteral("\n") + date, list);
+            item->setData(Qt::UserRole, info.absoluteFilePath());
+            item->setToolTip(info.absoluteFilePath());
+        }
+        status->setText(QStringLiteral("%1 matching screenshots (showing up to 300). Application filter inferred from filenames.").arg(count));
+    };
+    auto scan = [&]() {
+        files.clear();
+        const QString root = expandHomePath(readSettings().value(QStringLiteral("save_directory")).toString(localScreenshotDir()));
+        QDirIterator it(root, {QStringLiteral("*.png"), QStringLiteral("*.jpg"), QStringLiteral("*.jpeg"), QStringLiteral("*.webp")}, QDir::Files | QDir::NoSymLinks, QDirIterator::Subdirectories);
+        QStringList names;
+        while (it.hasNext()) {
+            it.next();
+            const QFileInfo info = it.fileInfo();
+            files.append(info);
+            names.append(appName(info));
+        }
+        std::sort(files.begin(), files.end(), [](const QFileInfo &a, const QFileInfo &b) { return a.lastModified() > b.lastModified(); });
+        names.removeDuplicates();
+        names.sort(Qt::CaseInsensitive);
+        apps->blockSignals(true);
+        apps->clear();
+        apps->addItem(QStringLiteral("All applications"), QString());
+        for (const QString &name : names) apps->addItem(name, name);
+        apps->blockSignals(false);
+        refresh();
+    };
+    QTimer filterTimer(&dialog);
+    filterTimer.setSingleShot(true);
+    QObject::connect(&filterTimer, &QTimer::timeout, &dialog, refresh);
+    QObject::connect(search, &QLineEdit::textChanged, &dialog, [&]() { filterTimer.start(250); });
+    QObject::connect(apps, &QComboBox::currentIndexChanged, &dialog, refresh);
+    QObject::connect(reload, &QPushButton::clicked, &dialog, scan);
+    QObject::connect(open, &QPushButton::clicked, &dialog, [&]() {
+        if (!selected().isEmpty()) QDesktopServices::openUrl(QUrl::fromLocalFile(selected()));
+    });
+    QObject::connect(list, &QListWidget::itemDoubleClicked, &dialog, [&](QListWidgetItem *item) {
+        QDesktopServices::openUrl(QUrl::fromLocalFile(item->data(Qt::UserRole).toString()));
+    });
+    QObject::connect(folder, &QPushButton::clicked, &dialog, [&]() { if (!selected().isEmpty()) openScreenshotFolder(selected()); });
+    QObject::connect(copy, &QPushButton::clicked, &dialog, [&]() { if (!selected().isEmpty()) QApplication::clipboard()->setText(selected()); });
+    QObject::connect(remove, &QPushButton::clicked, &dialog, [&]() { if (!selected().isEmpty()) { deleteScreenshot(selected(), &dialog); scan(); } });
+    QObject::connect(close, &QPushButton::clicked, &dialog, &QDialog::accept);
+    scan();
     dialog.exec();
     return 0;
 }
@@ -1730,13 +1988,29 @@ static int runTray(QApplication &app)
     QObject::connect(monitor, &QAction::triggered, &tray, [&]() { capture(QStringLiteral("fullscreen")); });
     QObject::connect(region, &QAction::triggered, &tray, [&]() { capture(QStringLiteral("region")); });
     QObject::connect(workspace, &QAction::triggered, &tray, [&]() { capture(QStringLiteral("workspace")); });
+    auto *ocr = menu.addAction(QStringLiteral("Extract text from region (OCR)"));
+    QObject::connect(ocr, &QAction::triggered, &tray, [&]() {
+        QTimer::singleShot(250, &tray, [launch]() { launch({QStringLiteral("region"), QStringLiteral("--ocr")}); });
+    });
     menu.addSeparator();
+    auto *history = menu.addAction(QStringLiteral("Screenshot history"));
+    QObject::connect(history, &QAction::triggered, &tray, [&]() { launch({QStringLiteral("--history")}); });
+    auto *sync = menu.addAction(QStringLiteral("Retry pending second copies"));
+    QObject::connect(sync, &QAction::triggered, &tray, [&]() { launch({QStringLiteral("--sync-pending")}); });
+    QTimer syncTimer;
+    QObject::connect(&syncTimer, &QTimer::timeout, &tray, []() {
+        if (!QDir(queueDir()).entryList({QStringLiteral("*.json")}, QDir::Files).isEmpty())
+            QProcess::startDetached(QCoreApplication::applicationFilePath(), {QStringLiteral("--sync-pending")});
+    });
+    syncTimer.start(60000);
+    if (!QDir(queueDir()).entryList({QStringLiteral("*.json")}, QDir::Files).isEmpty())
+        QProcess::startDetached(QCoreApplication::applicationFilePath(), {QStringLiteral("--sync-pending")});
     auto *settings = menu.addAction(QStringLiteral("Settings"));
     QObject::connect(settings, &QAction::triggered, &tray, [&]() { launch({QStringLiteral("--settings")}); });
     auto *folder = menu.addAction(QStringLiteral("Open screenshots folder"));
     QObject::connect(folder, &QAction::triggered, &tray, []() {
         const QString path = expandHomePath(readSettings().value(QStringLiteral("save_directory"))
-            .toString(QStringLiteral("/mnt/share/Screenshots")));
+            .toString(localScreenshotDir()));
         if (!QDir(path).exists() || !QDesktopServices::openUrl(QUrl::fromLocalFile(path)))
             QMessageBox::warning(nullptr, QStringLiteral("KWinShot"), QStringLiteral("Could not open screenshot directory: ") + path);
     });
@@ -1758,6 +2032,8 @@ static Config parseConfig(QApplication &app)
     parser.setApplicationDescription(QStringLiteral("Fast KWin-native screenshots."));
     parser.addHelpOption();
     parser.addVersionOption();
+    parser.addOption(QCommandLineOption(QStringLiteral("history"), QStringLiteral("Open screenshot history.")));
+    parser.addOption(QCommandLineOption(QStringLiteral("sync-pending"), QStringLiteral("Retry queued second copies.")));
     parser.addOption(QCommandLineOption(QStringLiteral("tray"), QStringLiteral("Show the system tray icon.")));
     parser.addOption(QCommandLineOption(QStringLiteral("settings"), QStringLiteral("Open graphical settings.")));
     QCommandLineOption configuredOption(QStringLiteral("capture"), QStringLiteral("Capture using the saved GUI settings."));
@@ -1773,7 +2049,7 @@ static Config parseConfig(QApplication &app)
     QCommandLineOption autosaveOption(QStringLiteral("autosave"),
                                       QStringLiteral("Write PNG to the configured screenshot directory."));
     QCommandLineOption autosaveDirOption(QStringLiteral("autosave-dir"),
-                                         QStringLiteral("Directory for --autosave. Defaults to /mnt/share/Screenshots."),
+                                         QStringLiteral("Directory for --autosave. Defaults to local Pictures/Screenshots."),
                                          QStringLiteral("path"));
     QCommandLineOption autosaveTemplateOption(QStringLiteral("autosave-template"),
                                               QStringLiteral("Filename template for --autosave. Supports {datetime}, {date}, {time}, {target}, {app}, and {random}."),
@@ -1829,6 +2105,7 @@ static Config parseConfig(QApplication &app)
     {
         config.autosaveDir = obj.value(QStringLiteral("save_directory")).toString(config.autosaveDir);
         const QString filename = obj.value(QStringLiteral("filename_template")).toString(config.autosaveTemplate);
+        config.autosaveDir = QDir(expandHomePath(config.autosaveDir)).absolutePath();
         if (!filename.isEmpty() && !filename.contains(QChar('/')) && !filename.contains(QChar('\\')))
             config.autosaveTemplate = filename;
         const QString folder = obj.value(QStringLiteral("folder_template")).toString(QStringLiteral("YYYY-MM"));
@@ -1874,7 +2151,8 @@ static Config parseConfig(QApplication &app)
                                       QStringLiteral("--autosave-dir requires a path."),
                                       1);
         }
-        config.autosaveDir = parser.value(autosaveDirOption);
+        config.autosaveDir = QDir(expandHomePath(parser.value(autosaveDirOption))).absolutePath();
+        config.secondaryDir.clear();
     }
 
     if (parser.isSet(autosaveTemplateOption)) {
@@ -2055,6 +2333,8 @@ int main(int argc, char **argv)
     QCoreApplication::setApplicationVersion(QStringLiteral("0.1.0"));
     QGuiApplication::setDesktopFileName(QStringLiteral("net.local.kwinshot"));
 
+    if (app.arguments().size() == 2 && app.arguments().at(1) == QStringLiteral("--history"))
+        return showHistory();
     if (app.arguments().size() == 2 && app.arguments().at(1) == QStringLiteral("--sync-pending"))
         return retryPendingCopies();
     if (app.arguments().size() == 4 && app.arguments().at(1) == QStringLiteral("--notify-saved"))

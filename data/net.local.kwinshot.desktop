@@ -7,7 +7,7 @@ StartupNotify=false
 Type=Application
 Categories=Utility;
 Keywords=screenshot;capture;wayland;kwin;
-Actions=RegionScreenshot;ActiveWindowScreenshot;CurrentScreenScreenshot;WorkspaceScreenshot;RegionClipboardScreenshot;RegionAutosaveScreenshot;ConfiguredRegionScreenshot;Settings;Tray;
+Actions=RegionScreenshot;ActiveWindowScreenshot;CurrentScreenScreenshot;WorkspaceScreenshot;RegionClipboardScreenshot;RegionAutosaveScreenshot;ConfiguredRegionScreenshot;Settings;Tray;History;OCR;
 X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2
 X-KDE-GlobalAccel-CommandShortcut=true
 
@@ -18,7 +18,7 @@ X-KDE-Shortcuts=Meta+Shift+Print
 
 [Desktop Action ActiveWindowScreenshot]
 Name=Capture Active Window
-Exec=/usr/local/bin/kwinshot active-window
+Exec=/usr/local/bin/kwinshot active-window --capture
 X-KDE-Shortcuts=Meta+Print
 
 [Desktop Action CurrentScreenScreenshot]
@@ -28,7 +28,7 @@ X-KDE-Shortcuts=Shift+Print
 
 [Desktop Action WorkspaceScreenshot]
 Name=Capture Workspace
-Exec=/usr/local/bin/kwinshot workspace
+Exec=/usr/local/bin/kwinshot workspace --capture
 
 [Desktop Action RegionClipboardScreenshot]
 Name=Capture Region to Clipboard
@@ -51,3 +51,11 @@ Exec=/usr/local/bin/kwinshot --settings
 [Desktop Action Tray]
 Name=Show System Tray Icon
 Exec=/usr/local/bin/kwinshot --tray
+
+[Desktop Action History]
+Name=Screenshot History
+Exec=/usr/local/bin/kwinshot --history
+
+[Desktop Action OCR]
+Name=Extract Text from Region
+Exec=/usr/local/bin/kwinshot region --ocr
