@@ -58,6 +58,7 @@
 #include <QGroupBox>
 #include <QDirIterator>
 #include <QImageReader>
+#include <QPixmap>
 #include <QImageWriter>
 #include <QStorageInfo>
 #include <QUuid>
@@ -121,6 +122,7 @@ struct Config {
     QString secondaryMount;
     QString imageFormat = QStringLiteral("png");
     int imageQuality = 90;
+    int pngCompression = 6;
     bool retryCopies = true;
     bool ocr = false;
     QString ocrLanguage = QStringLiteral("eng");
@@ -768,6 +770,7 @@ static bool writeOutput(const QImage &image, const Config &config)
     }
     QImageWriter writer(&file, format);
     if (format == "jpeg" || format == "webp") writer.setQuality(config.imageQuality);
+    if (format == "png" && autosave) writer.setCompression(config.pngCompression);
     if (!writer.write(image) || !file.commit()) {
         std::fprintf(stderr, "kwinshot: failed to save %s: %s\n", qPrintable(path), qPrintable(writer.errorString()));
         return false;
@@ -956,7 +959,7 @@ static QString autosavePath(const Config &config)
     return {};
 }
 
-static bool saveImageWithDialog(const QImage &image, bool captureSound)
+static bool saveImageWithDialog(const QImage &image, const Config &config)
 {
     const QString filePath = QFileDialog::getSaveFileName(
         nullptr,
@@ -988,7 +991,7 @@ static bool saveImageWithDialog(const QImage &image, bool captureSound)
         return false;
     }
 
-    if (captureSound) playCaptureSound();
+    if (config.captureSound) playCaptureSound(config.soundVolume, config.soundStyle, config.soundFile);
     if (!writeClipboard(png)) {
         std::fprintf(stderr, "kwinshot: saved screenshot, but failed to copy it to clipboard\n");
     }
@@ -1505,6 +1508,8 @@ static QJsonObject defaultSettings()
         {QStringLiteral("retry_copies"), true},
         {QStringLiteral("image_format"), QStringLiteral("png")},
         {QStringLiteral("image_quality"), 90},
+        {QStringLiteral("png_compression"), 6},
+        {QStringLiteral("debug_logging"), false},
         {QStringLiteral("notifications"), true},
         {QStringLiteral("sound_volume"), 50},
         {QStringLiteral("sound_style"), QStringLiteral("soft")},
@@ -1601,6 +1606,10 @@ static int showSettings(QApplication &app)
     quality->setRange(1, 100);
     quality->setSuffix(QStringLiteral("%"));
     form->addRow(QStringLiteral("JPEG / WebP quality:"), quality);
+    auto *compression = new QSpinBox(&dialog);
+    compression->setRange(0, 9);
+    compression->setToolTip(QStringLiteral("0 = fastest, 9 = highest compression; PNG remains lossless."));
+    form->addRow(QStringLiteral("PNG compression:"), compression);
     auto *preview = new QLineEdit(&dialog);
     preview->setReadOnly(true);
     preview->setMinimumWidth(280);
@@ -1703,6 +1712,8 @@ static int showSettings(QApplication &app)
         QProcess::startDetached(QCoreApplication::applicationFilePath(), {QStringLiteral("--history")});
     });
     form = advancedForm;
+    auto *debugLogging = new QCheckBox(QStringLiteral("Enable debug output (terminal / session log)"), &dialog);
+    form->addRow(debugLogging);
     auto *ocrLanguage = new QLineEdit(&dialog);
     form->addRow(QStringLiteral("OCR language:"), ocrLanguage);
     auto *ocrHint = new QLabel(QStringLiteral("Offline OCR uses Tesseract. Use eng for English, hun for Hungarian, or eng+hun for both. Assign Extract Text from Region in KDE Shortcuts."), &dialog);
@@ -1736,6 +1747,7 @@ static int showSettings(QApplication &app)
         const QString selectedFormat = format->currentData().toString();
         name += selectedFormat == QStringLiteral("jpeg") ? QStringLiteral(".jpg") : QStringLiteral(".") + selectedFormat;
         quality->setEnabled(selectedFormat != QStringLiteral("png"));
+        compression->setEnabled(selectedFormat == QStringLiteral("png"));
         QDir dir(expandHomePath(directory->text()));
         if (monthly->isChecked())
             dir = QDir(dir.filePath(now.toString(QStringLiteral("yyyy-MM"))));
@@ -1753,6 +1765,8 @@ static int showSettings(QApplication &app)
         retry->setChecked(value(QStringLiteral("retry_copies")).toBool(true));
         format->setCurrentIndex(qMax(0, format->findData(value(QStringLiteral("image_format")).toString())));
         quality->setValue(value(QStringLiteral("image_quality")).toInt(90));
+        compression->setValue(value(QStringLiteral("png_compression")).toInt(6));
+        debugLogging->setChecked(value(QStringLiteral("debug_logging")).toBool(false));
         notifications->setChecked(value(QStringLiteral("notifications")).toBool(true));
         volume->setValue(value(QStringLiteral("sound_volume")).toInt(50));
         volumeLabel->setText(QString::number(volume->value()) + QStringLiteral("%"));
@@ -1811,6 +1825,8 @@ static int showSettings(QApplication &app)
         obj.insert(QStringLiteral("retry_copies"), retry->isChecked());
         obj.insert(QStringLiteral("image_format"), format->currentData().toString());
         obj.insert(QStringLiteral("image_quality"), quality->value());
+        obj.insert(QStringLiteral("png_compression"), compression->value());
+        obj.insert(QStringLiteral("debug_logging"), debugLogging->isChecked());
         obj.insert(QStringLiteral("notifications"), notifications->isChecked());
         obj.insert(QStringLiteral("sound_volume"), volume->value());
         obj.insert(QStringLiteral("sound_style"), soundStyle->currentData().toString());
@@ -2131,6 +2147,7 @@ static Config parseConfig(QApplication &app)
     if (config.imageFormat != QStringLiteral("jpeg") && config.imageFormat != QStringLiteral("webp"))
         config.imageFormat = QStringLiteral("png");
     config.imageQuality = qBound(1, obj.value(QStringLiteral("image_quality")).toInt(90), 100);
+    config.pngCompression = qBound(0, obj.value(QStringLiteral("png_compression")).toInt(6), 9);
     config.ocrLanguage = obj.value(QStringLiteral("ocr_language")).toString(QStringLiteral("eng"));
     config.borderColor = defaultBorderColor(app);
     config.freeze = obj.value(QStringLiteral("freeze_screen")).toBool(true) && !parser.isSet(noFreezeOption);
@@ -2143,7 +2160,7 @@ static Config parseConfig(QApplication &app)
     config.screenName = parser.value(screenOption);
     config.interactive = parser.isSet(interactiveOption);
     config.printPath = parser.isSet(printPathOption);
-    config.debug = parser.isSet(debugOption) || qEnvironmentVariableIsSet("KWINSHOT_DEBUG");
+    config.debug = parser.isSet(debugOption) || qEnvironmentVariableIsSet("KWINSHOT_DEBUG") || obj.value(QStringLiteral("debug_logging")).toBool(false);
 
     if (parser.isSet(autosaveDirOption)) {
         if (parser.value(autosaveDirOption).isEmpty()) {
@@ -2423,7 +2440,7 @@ int main(int argc, char **argv)
             if (image.isNull()) {
                 return 1;
             }
-            return saveImageWithDialog(image, config.captureSound) ? 0 : 1;
+            return saveImageWithDialog(image, config) ? 0 : 1;
         }
     }
 
